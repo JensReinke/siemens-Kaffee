@@ -30,6 +30,7 @@ from homeassistant.auth import auth_provider_from_config
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.button import ButtonEntity
 from homeassistant.components.number import NumberEntity
+from homeassistant.components.recorder import Recorder
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.components.switch import SwitchEntity
@@ -42,6 +43,7 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.setup import async_setup_component
 from homeassistant.util import slugify
+from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     MockModule,
@@ -120,7 +122,13 @@ def home_connect(hass: HomeAssistant) -> Iterator[HomeConnectEinrichten]:
     """Eine Funktion, die Home Connect mit Geräten nachspielt (siehe home_connect_einrichten)."""
 
     class HomeConnectFlow(ConfigFlow):
-        """Nur damit Home Assistant den Konfigurationseintrag lädt."""
+        """Nur damit Home Assistant den Konfigurationseintrag lädt – und eine erneute Anmeldung verlangen kann."""
+
+        async def async_step_reauth(self, entry_data: Any) -> Any:
+            return await self.async_step_reauth_confirm()
+
+        async def async_step_reauth_confirm(self, user_input: Any = None) -> Any:
+            return self.async_show_form(step_id="reauth_confirm")
 
     with mock_config_flow(HOME_CONNECT, HomeConnectFlow):
         yield partial(home_connect_einrichten, hass)
@@ -265,6 +273,12 @@ GESCHIRRSPUELER_GERAET = {"Geschirrspüler": ("SN65ZX49CE", ["sensor.geschirrspu
 async def deutsche_zeitzone(hass: HomeAssistant) -> None:
     """Lässt Home Assistant in deutscher Zeit laufen."""
     await hass.config.async_set_time_zone("Europe/Berlin")
+
+
+@pytest.fixture
+def mock_recorder_before_hass(async_test_recorder: Any) -> None:
+    """Bereitet den Recorder vor, bevor Home Assistant startet – so verlangt es pytest-homeassistant-custom-component.
+    Eingeschaltet wird er nur in den Tests, die „verlauf“ (recorder_mock) anfordern."""
 
 
 @pytest.fixture
@@ -2404,6 +2418,8 @@ def test_lauf_erklaeren() -> None:
     assert installieren.lauf_erklaeren(leer, "kaffee") == "  unbekannte Zeit  state of sensor.alarm → Bedingung nicht erfüllt."
     zeitfenster = lauf({**ausloeser(None, "disarmed"), "condition/0": [{"result": {"result": False}}]})
     assert installieren.lauf_erklaeren(zeitfenster, "kaffee").endswith("  Alarmanlage → disarmed → außerhalb des Zeitfensters.")
+    schief = lauf({**ausloeser(None, "disarmed"), "action/0": [{"error": "x"}]}, error="Home Connect: 401", script_execution="error")
+    assert installieren.lauf_erklaeren(schief, "kaffee").endswith("  Alarmanlage → disarmed → Einschalten fehlgeschlagen: Home Connect: 401.")
 
 
 @pytest.mark.parametrize(
@@ -4101,3 +4117,383 @@ def test_spalten_zaehlen_und_reparieren() -> None:
     assert installieren._spalten_zaehlen("repeat(3, 1fr 2fr) auto !important") == 7
     assert installieren._spalten_reparieren("52px 52px repeat(9, minmax(0, 1fr)) 1fr))") == "52px 52px repeat(9, minmax(0, 1fr))"
     assert installieren._spalten_reparieren("1fr 1fr") == "1fr 1fr"
+
+
+# --- Prüfung (--pruefen): die letzten Morgen -----------------------------------
+
+
+@pytest.fixture
+def startzeit(freezer: FrozenDateTimeFactory) -> FrozenDateTimeFactory:
+    """Die Uhr steht schon vor dem Start von Home Assistant – so landet alles zur passenden Zeit im Verlauf."""
+    freezer.move_to(um("12:00:00", "2026-11-28"))
+    return freezer
+
+
+@pytest.fixture
+async def verlauf(
+    startzeit: FrozenDateTimeFactory, recorder_mock: Recorder, home_assistant: HomeAssistant, kaffeemaschine: None
+) -> FrozenDateTimeFactory:
+    """Home Assistant mit Recorder und Verlaufs-API – wie bei Jens (default_config). Die Reihenfolge zählt:
+    erst die Uhr, dann der Recorder, dann alles andere – sonst fehlt der Anfang im Verlauf."""
+    assert await async_setup_component(home_assistant, "history", {})
+    await home_assistant.async_block_till_done()
+    return startzeit
+
+
+def maschine_verfuegbar(hass: HomeAssistant, verfuegbar: bool) -> None:
+    """Home Connect verliert die Verbindung zur Maschine – oder hat sie wieder."""
+    schalter = hass.data["entity_components"]["switch"].get_entity(KAFFEEMASCHINE)
+    assert schalter is not None
+    schalter._attr_available = verfuegbar
+    schalter.async_write_ha_state()
+
+
+async def alarm(hass: HomeAssistant, freezer: FrozenDateTimeFactory, uhrzeit: str, tag: str, zustand: str) -> None:
+    freezer.move_to(um(uhrzeit, tag))
+    hass.states.async_set(ALARMANLAGE, zustand, {"friendly_name": "Alarmanlage"})
+    await hass.async_block_till_done()
+
+
+def frischer_token(hass: HomeAssistant, benutzer: MockUser) -> str:
+    """Ein neuer Zugangstoken – der aus der Fixture gilt nur 30 Minuten, und hier springt die Uhr um Tage."""
+    refresh_token = next(iter(benutzer.refresh_tokens.values()))
+    return hass.auth.async_create_access_token(refresh_token)
+
+
+async def test_pruefen_erklaert_die_letzten_morgen(
+    verlauf: FrozenDateTimeFactory,
+    home_assistant: HomeAssistant,
+    client: TestClient,
+    hass_access_token: str,
+    hass_admin_user: MockUser,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fünf Morgen, fünf Geschichten: alles gut, Maschine ohne Verbindung, Unscharf aus „nicht verfügbar“,
+    vor dem Zeitfenster unscharf, den ganzen Morgen scharf – --pruefen erklärt jeden einzeln."""
+    freezer = verlauf
+    code, _, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token)
+    assert code == 0, fehler
+
+    # So 29.11.: alles gut
+    await alarm(home_assistant, freezer, "06:30:00", "2026-11-29", "disarmed")
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "on"
+    freezer.move_to(um("08:00:00", "2026-11-29"))
+    await maschine(home_assistant, False)
+    await alarm(home_assistant, freezer, "22:30:00", "2026-11-29", "armed_night")
+
+    # Mo 30.11.: Home Connect hat keine Verbindung – Home Assistant verwirft den Einschaltbefehl ohne Fehler
+    freezer.move_to(um("05:30:00", "2026-11-30"))
+    maschine_verfuegbar(home_assistant, False)
+    await alarm(home_assistant, freezer, "06:35:00", "2026-11-30", "disarmed")
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "unavailable"
+    freezer.move_to(um("07:10:00", "2026-11-30"))
+    maschine_verfuegbar(home_assistant, True)
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "off"
+    await alarm(home_assistant, freezer, "22:30:00", "2026-11-30", "armed_night")
+
+    # Di 01.12.: die Alarmanlage kommt aus „nicht verfügbar“ – zählt nicht
+    await alarm(home_assistant, freezer, "06:00:00", "2026-12-01", "unavailable")
+    await alarm(home_assistant, freezer, "06:40:00", "2026-12-01", "disarmed")
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "off"
+    await alarm(home_assistant, freezer, "22:30:00", "2026-12-01", "armed_night")
+
+    # Mi 02.12.: vor dem Zeitfenster unscharf geschaltet
+    await alarm(home_assistant, freezer, "04:40:00", "2026-12-02", "disarmed")
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "off"
+    await alarm(home_assistant, freezer, "22:30:00", "2026-12-02", "armed_night")
+
+    # Do 03.12.: bleibt scharf – jetzt ist es 10:00 Uhr
+    freezer.move_to(um("10:00:00", "2026-12-03"))
+    await async_wait_recording_done(home_assistant)
+
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", frischer_token(home_assistant, hass_admin_user), "--pruefen", "--tage", "5"
+    )
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    assert "Prüfung – Stand jetzt:" in zeilen
+    # „zuletzt ausgelöst“ zählt nur Läufe, deren Bedingungen passten – der um 04:40 am 02.12. zählt nicht.
+    assert f"  Automation „{installieren.ALIAS}“: eingeschaltet, zuletzt ausgelöst Mo 30.11. 06:35" in zeilen
+    assert f"  Alarmanlage {ALARMANLAGE} („Alarmanlage“): „armed_night“ (seit Mi 02.12. 22:30)" in zeilen
+    assert f"  Kaffeemaschine {KAFFEEMASCHINE}: aus (seit Mo 30.11. 07:10)" in zeilen
+    assert "  Home Connect: „Home Connect“ geladen" in zeilen
+    assert "Die letzten 5 Morgen (Zeitfenster 05:00–09:00 Uhr):" in zeilen
+    anfang = zeilen.index("Die letzten 5 Morgen (Zeitfenster 05:00–09:00 Uhr):")
+    morgen = zeilen[anfang + 1 : anfang + 26]
+    kopf = f"  Alarmanlage {ALARMANLAGE} („Alarmanlage“): "
+    assert morgen == [
+        "Do 03.12.:",
+        kopf + "„armed_night“ seit Mi 02.12. 22:30, kein Wechsel im Zeitfenster",
+        "  Automation: nicht gelaufen",
+        "  Kaffeemaschine: blieb aus",
+        "  ⚠ Laut Home Assistant blieb die Alarmanlage den ganzen Morgen „armed_night“ – das Unscharfschalten kam "
+        "dort nicht an. Wird inzwischen über eine andere Entität unscharf geschaltet? (Keine andere Alarm-Entität "
+        "hat sich in der Zeit geändert.)",
+        "Mi 02.12.:",
+        kopf + "„disarmed“ seit 04:40, kein Wechsel im Zeitfenster",
+        "  Automation: nicht gelaufen",
+        "  Kaffeemaschine: blieb aus",
+        "  ⚠ Die Alarmanlage wurde schon um 04:40 unscharf geschaltet – vor dem Zeitfenster (05:00–09:00 Uhr), "
+        "deshalb blieb die Maschine aus. Die Automation hat das gesehen und wegen der Uhrzeit nichts getan. "
+        "Soll die Maschine auch so früh angehen: python3 installieren.py --von 04:30",
+        "Di 01.12.:",
+        kopf + "„armed_night“ seit Mo 30.11. 22:30, 06:00 → „nicht verfügbar“, 06:40 → „disarmed“ "
+        "(aus „nicht verfügbar“ – zählt nicht)",
+        "  Automation: nicht gelaufen",
+        "  Kaffeemaschine: blieb aus",
+        "  ⚠ Das Unscharfschalten um 06:40 kam aus „nicht verfügbar“ – so meldet sich die Alarmanlage nach einem "
+        "Neustart der Zentrale, ihrer Integration oder von Home Assistant. Solche Wechsel übergeht die Automation "
+        "absichtlich, damit die Maschine nicht bei jedem Neustart angeht. Passiert das öfter, verliert Home "
+        "Assistant morgens die Verbindung zur Alarmanlage – dann dort nachsehen.",
+        "Mo 30.11.:",
+        kopf + "„armed_night“ seit So 29.11. 22:30, 06:35 → „disarmed“",
+        "  Automation: lief um 06:35 → Kaffeemaschine eingeschaltet",
+        "  Kaffeemaschine: blieb aus, nicht verfügbar 05:30–07:10 (keine Verbindung zu Home Connect)",
+        "  ⚠ Die Automation lief um 06:35, aber die Kaffeemaschine war in Home Assistant gerade „nicht verfügbar“ "
+        "(keine Verbindung zu Home Connect) – Home Assistant hat den Einschaltbefehl deshalb verworfen, ohne einen "
+        "Fehler zu melden. Hilft: in Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect nachsehen "
+        "(steht dort eine Meldung zur Anmeldung?), und die Maschine im WLAN lassen (Standby, nicht am Netzschalter aus).",
+        "So 29.11.:",
+        kopf + "„armed_night“ seit Sa 28.11. 12:00, 06:30 → „disarmed“",
+        "  Automation: lief um 06:30 → Kaffeemaschine eingeschaltet",
+        "  Kaffeemaschine: an um 06:30 (durch die Automation), aus um 08:00",
+        "  ✓ Alles gut: Die Kaffeemaschine ging um 06:30 durch die Automation an.",
+    ]
+    assert "Urteil: Es ist kein Licht an der Maschine eingerichtet (--licht)." in zeilen
+    # Die Läufe in der Zeit von Home Assistant (nicht der des Rechners, auf dem das Skript läuft)
+    laeufe = zeilen.index(f"Letzte Läufe „{installieren.ALIAS}“:")
+    assert zeilen[laeufe + 1 : laeufe + 4] == [
+        "  02.12. 04:40:00  Alarmanlage → disarmed → außerhalb des Zeitfensters.",
+        "  30.11. 06:35:00  Alarmanlage → disarmed → Kaffeemaschine eingeschaltet.",
+        "  29.11. 06:30:00  Alarmanlage → disarmed → Kaffeemaschine eingeschaltet.",
+    ]
+    assert len(gespeicherte_automationen(home_assistant)) == 1  # nichts geändert
+
+    # Nur ein Morgen, mitten im Zeitfenster: läuft noch, noch nichts passiert.
+    freezer.move_to(um("06:10:00", "2026-12-04"))
+    await async_wait_recording_done(home_assistant)
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", frischer_token(home_assistant, hass_admin_user), "--pruefen", "--tage", "1"
+    )
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    anfang = zeilen.index("Der letzte Morgen (Zeitfenster 05:00–09:00 Uhr):")
+    # Scharf seit mehr als einem Tag vor dem Morgen: der Verlauf kennt nur noch den Beginn der Abfrage.
+    assert zeilen[anfang + 1 : anfang + 6] == [
+        "Fr 04.12. (Zeitfenster läuft noch):",
+        kopf + "„armed_night“ spätestens seit Do 03.12. 05:00, kein Wechsel im Zeitfenster",
+        "  Automation: nicht gelaufen",
+        "  Kaffeemaschine: blieb aus",
+        "  → Noch kein Unscharfschalten – das Zeitfenster läuft noch.",
+    ]
+
+
+async def test_pruefen_automation_ausgeschaltet_und_home_connect_anmeldung(
+    verlauf: FrozenDateTimeFactory,
+    home_assistant: HomeAssistant,
+    client: TestClient,
+    hass_access_token: str,
+    hass_admin_user: MockUser,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ist die Automation aus, sagt --pruefen das am Morgen und oben – und eine fällige Home-Connect-Anmeldung auch."""
+    freezer = verlauf
+    code, _, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token)
+    assert code == 0, fehler
+    [automation] = home_assistant.states.async_all("automation")
+    freezer.move_to(um("20:00:00", "2026-11-28"))
+    await home_assistant.services.async_call("automation", "turn_off", {"entity_id": automation.entity_id}, blocking=True)
+    await alarm(home_assistant, freezer, "06:30:00", "2026-11-29", "disarmed")
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "off"
+
+    [eintrag] = home_assistant.config_entries.async_entries(HOME_CONNECT)
+    eintrag.async_start_reauth(home_assistant)
+    await home_assistant.async_block_till_done()
+
+    freezer.move_to(um("10:00:00", "2026-11-29"))
+    await async_wait_recording_done(home_assistant)
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", frischer_token(home_assistant, hass_admin_user), "--pruefen", "--tage", "1"
+    )
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    assert f"  Automation „{installieren.ALIAS}“: ⚠ AUSGESCHALTET – so läuft sie nicht, noch nie ausgelöst" in zeilen
+    assert (
+        "  ⚠ Home Connect: „Home Connect“ geladen; verlangt eine neue Anmeldung → In Home Assistant unter "
+        "Einstellungen → Geräte & Dienste → Home Connect nachsehen." in zeilen
+    )
+    anfang = zeilen.index("Der letzte Morgen (Zeitfenster 05:00–09:00 Uhr):")
+    assert zeilen[anfang + 1 : anfang + 6] == [
+        "So 29.11.:",
+        f"  Alarmanlage {ALARMANLAGE} („Alarmanlage“): „armed_night“ seit Sa 28.11. 12:00, 06:30 → „disarmed“",
+        "  Automation: ausgeschaltet seit Sa 28.11. 20:00",
+        "  Kaffeemaschine: blieb aus",
+        "  ⚠ Die Automation war ausgeschaltet – deshalb blieb die Maschine aus. Einschalten: in Home Assistant unter "
+        f"Einstellungen → Automationen & Szenen den Schalter bei „{installieren.ALIAS}“ umlegen.",
+    ]
+
+
+def test_morgen_erklaeren_sonderfaelle() -> None:
+    """Die Urteile, die sich im echten Home Assistant schlecht nachspielen lassen: Neustart, Fehler beim
+    Einschalten, Maschine galt als an, Befehl ohne Wirkung, von Hand eingeschaltet, nach dem Zeitfenster,
+    andere Entität, keine Daten."""
+    zone = BERLIN
+    tag = "2026-12-02"
+
+    def z(uhrzeit: str, datum: str = tag) -> datetime:
+        return um(uhrzeit, datum)
+
+    def reihe(zeit: datetime, zustand: str, aktualisiert: datetime | None = None) -> dict[str, Any]:
+        return {"zeit": zeit, "zustand": zustand, "aktualisiert": aktualisiert or zeit, "attribute": {}}
+
+    fenster = (z("05:00:00"), z("09:00:00"), z("09:00:00"))
+    anlage = "sensor.vollschutz"
+    scharf_dann_unscharf = [reihe(z("22:00:00", "2026-12-01"), "Scharf"), reihe(z("06:41:00"), "Unscharf")]
+    automation_an = [reihe(z("12:00:00", "2026-11-20"), "on")]
+
+    def lauf(zeit: str, trace: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        return {"timestamp": {"start": z(zeit).isoformat()}, "trace": trace, **extra}
+
+    def erklaeren(**teile: Any) -> list[str]:
+        daten = {
+            "anlagen": {anlage: scharf_dann_unscharf},
+            "unscharf": "Unscharf",
+            "maschine": [reihe(z("20:00:00", "2026-12-01"), "off")],
+            "automation": automation_an,
+            "laeufe": [],
+            "namen": {anlage: "Vollschutz"},
+            "von": "05:00",
+            "bis": "09:00",
+            "kandidaten": {},
+        }
+        daten.update(teile)
+        return installieren.morgen_erklaeren(fenster, daten, zone)
+
+    # Home Assistant startete kurz vor dem Unscharfschalten neu: der Zustand der Automation wird neu gesetzt.
+    zeilen = erklaeren(automation=automation_an + [reihe(z("06:39:00"), "on")])
+    assert zeilen[:3] == [
+        "Mi 02.12.:",
+        "  Alarmanlage sensor.vollschutz („Vollschutz“): „Scharf“ seit Di 01.12. 22:00, 06:41 → „Unscharf“",
+        "  Automation: nicht gelaufen",
+    ]
+    assert zeilen[4] == (
+        "  ⚠ Die Alarmanlage wurde um 06:41 unscharf, aber Home Assistant startete um 06:39 gerade neu "
+        "(Update oder Neustart?) – in dem Moment lief keine Automation."
+    )
+    # Unscharf, aber kein Lauf und kein Neustart: Auslöser prüfen.
+    zeilen = erklaeren()
+    assert zeilen[4].startswith("  ⚠ Die Alarmanlage wurde um 06:41 unscharf, die Automation lief aber nicht. Prüfe in Home Assistant")
+    assert "sensor.vollschutz → „Unscharf“" in zeilen[4]
+
+    # Ein Lauf erkennt man an Einträgen, bei denen sich nur Attribute geändert haben.
+    gelaufen = automation_an + [reihe(z("12:00:00", "2026-11-20"), "on", z("06:41:01")), reihe(z("12:00:00", "2026-11-20"), "on", z("06:41:03"))]
+    # Fehler beim Einschalten (aus der Ablaufverfolgung).
+    schief = lauf("06:41:01", {"action/0": [{"error": "x"}]}, error="Home Connect antwortet nicht", script_execution="error")
+    zeilen = erklaeren(automation=gelaufen, laeufe=[schief])
+    assert zeilen[2] == "  Automation: lief um 06:41 → Einschalten fehlgeschlagen: Home Connect antwortet nicht"
+    assert zeilen[4].startswith("  ⚠ Die Automation lief um 06:41, das Einschalten schlug fehl: Home Connect antwortet nicht. Hilft:")
+    # Die Maschine galt schon als an.
+    schon_an = lauf("06:41:01", {"condition/1": [{"result": {"result": False}}]}, script_execution="failed_conditions")
+    zeilen = erklaeren(automation=gelaufen, laeufe=[schon_an], maschine=[reihe(z("23:00:00", "2026-12-01"), "on")])
+    assert zeilen[2] == "  Automation: lief um 06:41 → Kaffeemaschine war schon an"
+    assert zeilen[3] == "  Kaffeemaschine: war schon an seit Di 01.12. 23:00"
+    assert zeilen[4].startswith("  ⚠ Die Automation lief um 06:41, hielt die Maschine aber für eingeschaltet (Home Connect meldete „an“ seit Di 01.12. 23:00)")
+    # Befehl gegeben, Maschine meldet sich nicht – ohne Einzelheiten in der Ablaufverfolgung.
+    zeilen = erklaeren(automation=gelaufen)
+    assert zeilen[2] == "  Automation: lief um 06:41 (Einzelheiten nicht mehr in der Ablaufverfolgung)"
+    assert zeilen[4].startswith("  ⚠ Die Automation lief um 06:41 und Home Assistant hat den Einschaltbefehl an Home Connect gegeben, die Maschine meldete sich aber nicht als an.")
+    assert zeilen[4].endswith("(Einzelheiten dieses Laufs stehen nicht mehr in der Ablaufverfolgung.)")
+    # Von Hand eingeschaltet, lange nach dem Lauf.
+    gut = lauf("06:41:01", {"action/0": [{"result": {}}]})
+    zeilen = erklaeren(automation=gelaufen, laeufe=[gut], maschine=[reihe(z("20:00:00", "2026-12-01"), "off"), reihe(z("07:30:00"), "on")])
+    assert zeilen[3] == "  Kaffeemaschine: an um 07:30 (von Hand oder per App)"
+    assert zeilen[4].startswith("  ⚠ Die Automation lief um 06:41, die Maschine ging aber erst um 07:30 an – von Hand oder per App.")
+    # Direkt nach dem Lauf an: alles gut – auch wenn die Ablaufverfolgung nichts mehr weiß.
+    zeilen = erklaeren(automation=gelaufen, maschine=[reihe(z("20:00:00", "2026-12-01"), "off"), reihe(z("06:41:20"), "on"), reihe(z("08:30:00"), "off")])
+    assert zeilen[3:] == [
+        "  Kaffeemaschine: an um 06:41 (durch die Automation), aus um 08:30",
+        "  ✓ Alles gut: Die Kaffeemaschine ging um 06:41 durch die Automation an.",
+    ]
+    # Zeitzone verstellt: die Automation hielt 06:41 für außerhalb des Zeitfensters.
+    daneben = lauf("06:41:01", {"condition/0": [{"result": {"result": False}}]}, script_execution="failed_conditions")
+    zeilen = erklaeren(automation=gelaufen, laeufe=[daneben])
+    assert zeilen[4].startswith("  ⚠ Die Automation hielt 06:41 für außerhalb des Zeitfensters 05:00–09:00 Uhr – stimmt die Zeitzone")
+
+    # Den ganzen Morgen scharf, unscharf erst um 09:20 – und eine andere Entität, die sich geändert hat.
+    spaet = [reihe(z("22:00:00", "2026-12-01"), "Scharf"), reihe(z("09:20:00"), "Unscharf")]
+    zeilen = erklaeren(anlagen={anlage: spaet})
+    assert zeilen[1] == "  Alarmanlage sensor.vollschutz („Vollschutz“): „Scharf“ seit Di 01.12. 22:00, kein Wechsel im Zeitfenster"
+    assert zeilen[4] == (
+        "  ⚠ Laut Home Assistant blieb die Alarmanlage den ganzen Morgen „Scharf“ – unscharf wurde sie erst um 09:20, "
+        "nach dem Zeitfenster (bis 09:00 Uhr). Soll die Maschine dann noch angehen: python3 installieren.py --bis 09:30"
+    )
+    stumm = [reihe(z("22:00:00", "2026-12-01"), "Scharf")]
+    anderer = {"sensor.huellschutz": [reihe(z("22:00:00", "2026-12-01"), "Scharf"), reihe(z("06:41:00"), "Unscharf")]}
+    zeilen = erklaeren(anlagen={anlage: stumm}, kandidaten=anderer)
+    assert zeilen[4].endswith(
+        "Wird inzwischen über eine andere Entität unscharf geschaltet? In der Zeit haben sich geändert: "
+        "sensor.huellschutz 06:41 → „Unscharf“. Passt eine davon: python3 installieren.py --alarmanlage <entity_id>"
+    )
+    # Die ganze Nacht unscharf.
+    zeilen = erklaeren(anlagen={anlage: [reihe(z("23:10:00", "2026-12-01"), "Unscharf")]})
+    assert zeilen[4] == (
+        "  ⚠ Die Alarmanlage war die ganze Nacht unscharf (seit Di 01.12. 23:10) – morgens gab es kein "
+        "Unscharfschalten, also nichts, worauf die Automation reagieren konnte."
+    )
+    # Keine Verbindung zur Alarmanlage.
+    zeilen = erklaeren(anlagen={anlage: [reihe(z("03:00:00"), "unavailable")]})
+    assert zeilen[1] == "  Alarmanlage sensor.vollschutz („Vollschutz“): „nicht verfügbar“ seit 03:00, kein Wechsel im Zeitfenster"
+    assert zeilen[4].startswith("  ⚠ Home Assistant hatte keine Verbindung zur Alarmanlage (sensor.vollschutz „nicht verfügbar“ seit 03:00)")
+    # Gar keine Daten.
+    zeilen = erklaeren(anlagen={anlage: []}, maschine=[], automation=[], automation_da=False)
+    assert zeilen[1:] == [
+        "  Alarmanlage sensor.vollschutz („Vollschutz“): keine Daten im Verlauf (Recorder)",
+        "  Automation: nicht geladen",
+        "  Kaffeemaschine: keine Daten im Verlauf (Recorder)",
+        "  ? Ohne Verlauf der Alarmanlage lässt sich dieser Morgen nicht beurteilen – ist die Entität vom Recorder "
+        "ausgeschlossen oder erst seit Kurzem in Home Assistant?",
+    ]
+    # Zwei Anlagen (Hüllschutz und Vollschutz): ein echtes Unscharfschalten reicht, die Maschine ging an.
+    zwei = {anlage: scharf_dann_unscharf, "sensor.huellschutz": [reihe(z("22:00:00", "2026-12-01"), "Scharf")]}
+    zeilen = erklaeren(anlagen=zwei, automation=gelaufen, maschine=[reihe(z("20:00:00", "2026-12-01"), "off"), reihe(z("06:41:30"), "on")])
+    assert zeilen[2] == "  Alarmanlage sensor.huellschutz: „Scharf“ seit Di 01.12. 22:00, kein Wechsel im Zeitfenster"
+    assert zeilen[-1] == "  ✓ Alles gut: Die Kaffeemaschine ging um 06:41 durch die Automation an."
+
+
+def test_morgen_fenster_und_helfer() -> None:
+    jetzt = um("10:00:00", "2026-12-03")
+    fenster = installieren.morgen_fenster("05:00:00", "09:00:00", BERLIN, 3, jetzt)
+    assert [(a.isoformat(), e.isoformat(), g.isoformat()) for a, e, g in fenster] == [
+        ("2026-12-03T05:00:00+01:00", "2026-12-03T09:00:00+01:00", "2026-12-03T09:00:00+01:00"),
+        ("2026-12-02T05:00:00+01:00", "2026-12-02T09:00:00+01:00", "2026-12-02T09:00:00+01:00"),
+        ("2026-12-01T05:00:00+01:00", "2026-12-01T09:00:00+01:00", "2026-12-01T09:00:00+01:00"),
+    ]
+    # Vor dem heutigen Fenster zählt gestern als letzter Morgen; mitten im Fenster endet es „jetzt“.
+    frueh = installieren.morgen_fenster("05:00:00", "09:00:00", BERLIN, 1, um("04:00:00", "2026-12-03"))
+    assert [a.isoformat() for a, _, _ in frueh] == ["2026-12-02T05:00:00+01:00"]
+    mitten = installieren.morgen_fenster("05:00:00", "09:00:00", BERLIN, 1, um("06:10:00", "2026-12-03"))
+    assert [(a.isoformat(), e.isoformat(), g.isoformat()) for a, e, g in mitten] == [
+        ("2026-12-03T05:00:00+01:00", "2026-12-03T06:10:00+01:00", "2026-12-03T09:00:00+01:00")
+    ]
+    # Ein Fenster über Mitternacht endet am nächsten Tag.
+    nacht = installieren.morgen_fenster("22:00:00", "02:00:00", BERLIN, 1, um("23:00:00", "2026-12-03"))
+    assert [(a.isoformat(), g.isoformat()) for a, _, g in nacht] == [("2026-12-03T22:00:00+01:00", "2026-12-04T02:00:00+01:00")]
+
+    assert installieren._halbe_stunde(um("04:40:00"), BERLIN, vorher=True) == "04:30"
+    assert installieren._halbe_stunde(um("04:10:00"), BERLIN, vorher=True) == "04:00"
+    assert installieren._halbe_stunde(um("09:20:00"), BERLIN, vorher=False) == "09:30"
+    assert installieren._halbe_stunde(um("09:30:00"), BERLIN, vorher=False) == "10:00"
+    assert installieren._halbe_stunde(um("23:50:00"), BERLIN, vorher=False) == "23:30"
+    assert installieren._uhr(um("06:41:00", "2026-12-02"), BERLIN, um("06:41:00", "2026-12-02").date()) == "06:41"
+    assert installieren._uhr(um("06:41:00", "2026-12-02"), BERLIN, um("06:41:00", "2026-12-03").date()) == "Mi 02.12. 06:41"
+    assert installieren._uhr(um("06:41:00", "2026-12-02"), BERLIN) == "Mi 02.12. 06:41"
+
+    assert installieren.zeitzone("Europe/Berlin").key == "Europe/Berlin"
+    assert installieren.zeitzone("Nirgendwo/Hier") is not None
+    assert installieren.zeitzone(None) is not None
+    assert installieren.anzahl_tage(" 7 ") == 7
+    for falsch in ("0", "11", "drei"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            installieren.anzahl_tage(falsch)
+    assert installieren.zustandsname("unavailable") == "„nicht verfügbar“"
+    assert installieren.zustandsname("Unscharf") == "„Unscharf“"

@@ -64,6 +64,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Iterator, Optional
 
+try:
+    import zoneinfo
+except ImportError:  # Python 3.8
+    zoneinfo = None  # type: ignore[assignment]
+
 AUTOMATION_ID = "siemens_kaffee_bei_unscharf"
 ALIAS = "Kaffeemaschine an, wenn die Alarmanlage morgens unscharf geschaltet wird"
 # Die zweite Automation für --licht: Licht an der Maschine folgt der Kaffeemaschine.
@@ -108,6 +113,13 @@ ZEITLIMIT = 30  # Sekunden pro Anfrage
 AUSSCHALT_SEKUNDEN = 30  # so lange wartet der Probelauf, bis die Maschine wieder aus ist
 VERALTET_MINUTEN = 60  # ab diesem Alter gilt ein Helligkeitswert bei --pruefen als alt
 LAEUFE = 5  # so viele Läufe je Automation zeigt --pruefen (mehr merkt sich Home Assistant nicht)
+MORGEN = 3  # so viele Morgen erklärt --pruefen aus dem Verlauf (--tage ändert das)
+MAX_MORGEN = 10  # länger behält Home Assistant den Verlauf standardmäßig nicht
+EINSCHALT_MINUTEN = 3  # so lange nach dem Lauf der Automation darf die Maschine brauchen, bis sie „an“ meldet
+NEUSTART_MINUTEN = 5  # ein Neustart von Home Assistant so kurz vor dem Unscharfschalten erklärt einen fehlenden Lauf
+UNECHT = ("unavailable", "unknown", "arming")  # aus diesen Zuständen zählt ein Wechsel nicht als Unscharfschalten
+WOCHENTAGE = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
+ZUSTANDSNAMEN = {"unavailable": "nicht verfügbar", "unknown": "unbekannt"}
 PROBELAUF_SCHON_AN = "Die Kaffeemaschine ist schon an – zum Ausprobieren bitte erst ausschalten."
 STANDARD_UNSCHARF = "disarmed"  # Zustand „unscharf“ einer Alarmzentrale
 
@@ -1508,15 +1520,26 @@ def _ergebnis(trace: dict[str, Any], pfad: str) -> dict[str, Any]:
     return (schritte[-1].get("result") or {}) if schritte and isinstance(schritte[-1], dict) else {}
 
 
-def lauf_erklaeren(lauf: dict[str, Any], art: str, grenze: Optional[float] = None) -> str:
+def lauf_erklaeren(
+    lauf: dict[str, Any], art: str, grenze: Optional[float] = None, zone: Optional[datetime.tzinfo] = None
+) -> str:
     """Ein Lauf aus der Ablaufverfolgung in einem Satz: Uhrzeit, Auslöser, Ergebnis.
 
     ``art`` ist „licht“ für die Licht-Automation oder „kaffee“ für die Hauptautomation;
-    ``grenze`` die Dunkel-Schwelle, falls die Ablaufverfolgung sie nicht selbst nennt.
+    ``grenze`` die Dunkel-Schwelle, falls die Ablaufverfolgung sie nicht selbst nennt;
+    ``zone`` die Zeitzone für die Uhrzeit (sonst die des Rechners).
     """
+    wann, wer, was = lauf_ergebnis(lauf, art, grenze, zone)
+    return f"  {wann}  {wer} → {was}."
+
+
+def lauf_ergebnis(
+    lauf: dict[str, Any], art: str, grenze: Optional[float] = None, zone: Optional[datetime.tzinfo] = None
+) -> tuple[str, str, str]:
+    """(Uhrzeit, Auslöser, Ergebnis) eines Laufs aus der Ablaufverfolgung – siehe lauf_erklaeren."""
     trace = lauf.get("trace") or {}
     zeit = zeit_lesen((lauf.get("timestamp") or {}).get("start"))
-    wann = f"{zeit:%d.%m. %H:%M:%S}" if zeit else "unbekannte Zeit"
+    wann = f"{zeit.astimezone(zone):%d.%m. %H:%M:%S}" if zeit else "unbekannte Zeit"
 
     ausloeser: dict[str, Any] = {}
     for pfad, schritte in trace.items():
@@ -1566,12 +1589,576 @@ def lauf_erklaeren(lauf: dict[str, Any], art: str, grenze: Optional[float] = Non
     ausfuehrung = lauf.get("script_execution")
     # „failed_conditions“ heißt nur: eine Bedingung traf nicht zu – das steht schon im Ergebnis.
     if fehler or (ausfuehrung and ausfuehrung not in ("finished", "failed_conditions")):
-        was += f" – Fehler: {fehler or ausfuehrung}"
-    return f"  {wann}  {wer} → {was}."
+        if art == "kaffee" and "action/0" in trace:
+            was = f"Einschalten fehlgeschlagen: {fehler or ausfuehrung}"
+        else:
+            was += f" – Fehler: {fehler or ausfuehrung}"
+    return wann, wer, was
 
 
-def pruefung(ha: HomeAssistant, zustaende: dict[str, dict[str, Any]]) -> str:
-    """Erklärt in Klartext, warum das Licht an oder aus ist – mit den letzten Läufen beider Automationen."""
+def anzahl_tage(text: str) -> int:
+    """„3“ → 3 – so viele Morgen erklärt --pruefen."""
+    try:
+        wert = int(text.strip())
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"„{text}“ ist keine Anzahl von Tagen wie 3") from None
+    if not 1 <= wert <= MAX_MORGEN:
+        raise argparse.ArgumentTypeError(
+            f"--tage: 1 bis {MAX_MORGEN} – länger behält Home Assistant den Verlauf meist nicht"
+        )
+    return wert
+
+
+def zeitzone(name: Any) -> datetime.tzinfo:
+    """Die Zeitzone von Home Assistant – in ihr gilt das Zeitfenster der Automation."""
+    if isinstance(name, str) and name and zoneinfo is not None:
+        try:
+            return zoneinfo.ZoneInfo(name)
+        except Exception:  # unbekannte Zone oder keine Zeitzonendaten: dann die Zeit dieses Rechners
+            pass
+    return datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc
+
+
+def zustandsname(zustand: Any) -> str:
+    return f"„{ZUSTANDSNAMEN.get(str(zustand), str(zustand))}“"
+
+
+def verlauf(
+    ha: HomeAssistant,
+    entity_ids: list[str],
+    von: datetime.datetime,
+    bis: datetime.datetime,
+    alles: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    """Der Verlauf aus dem Recorder von Home Assistant: je Entität die Einträge (zeit, zustand, aktualisiert,
+    attribute) von ``von`` bis ``bis``. Der erste ist der Zustand zu Beginn – Home Assistant gibt ihm als Zeit
+    aber nur den Beginn der Abfrage, nicht, seit wann er gilt; solche Einträge tragen ``anfang``.
+    Mit ``alles`` kommen auch Einträge, bei denen sich nur Attribute geändert haben (etwa „zuletzt ausgelöst“
+    einer Automation). Ein Zustand, der neu gesetzt wird, ohne sich zu ändern, zeigt einen Neustart an."""
+    if not entity_ids:
+        return {}
+    abfrage = {"filter_entity_id": ",".join(entity_ids), "end_time": bis.isoformat()}
+    if alles:
+        abfrage["significant_changes_only"] = "0"
+    pfad = f"/api/history/period/{urllib.parse.quote(von.isoformat())}?{urllib.parse.urlencode(abfrage)}"
+    if not alles:
+        pfad += "&no_attributes"
+    ergebnis: dict[str, list[dict[str, Any]]] = {entity_id: [] for entity_id in entity_ids}
+    for reihe in ha.get_json(pfad) or []:
+        if not (isinstance(reihe, list) and reihe and isinstance(reihe[0], dict)):
+            continue
+        liste = ergebnis.get(str(reihe[0].get("entity_id")))
+        if liste is None:
+            continue
+        for eintrag in reihe:
+            zeit = zeit_lesen(eintrag.get("last_changed")) if isinstance(eintrag, dict) else None
+            if zeit is None:
+                continue
+            attribute = eintrag.get("attributes")
+            liste.append(
+                {
+                    "zeit": zeit,
+                    "zustand": str(eintrag.get("state")),
+                    "aktualisiert": zeit_lesen(eintrag.get("last_updated")) or zeit,
+                    "attribute": attribute if isinstance(attribute, dict) else {},
+                    "anfang": zeit <= von + datetime.timedelta(seconds=1),
+                }
+            )
+    return ergebnis
+
+
+def _wechsel(rows: list[dict[str, Any]]) -> list[tuple[datetime.datetime, str, str]]:
+    """Die echten Zustandswechsel eines Verlaufs als (Zeit, vorher, nachher)."""
+    return [
+        (nachher["zeit"], vorher["zustand"], nachher["zustand"])
+        for vorher, nachher in zip(rows, rows[1:])
+        if nachher["zustand"] != vorher["zustand"]
+    ]
+
+
+def _neustarts(rows: list[dict[str, Any]]) -> list[datetime.datetime]:
+    """Zeiten, zu denen ein Zustand neu gesetzt wurde, ohne sich zu ändern – so sieht ein Neustart von Home
+    Assistant (oder ein Neuladen der Integration bzw. Automation) im Verlauf aus."""
+    return [
+        nachher["zeit"]
+        for vorher, nachher in zip(rows, rows[1:])
+        if nachher["zustand"] == vorher["zustand"]
+        and nachher["zeit"] == nachher["aktualisiert"]
+        and nachher["zeit"] != vorher["zeit"]
+    ]
+
+
+def _zustand_um(rows: list[dict[str, Any]], zeit: datetime.datetime) -> Optional[dict[str, Any]]:
+    """Der Eintrag, der zu ``zeit`` galt."""
+    passend = [r for r in rows if r["zeit"] <= zeit]
+    return passend[-1] if passend else None
+
+
+def _ausloesungen(rows: list[dict[str, Any]], laeufe: Optional[list[dict[str, Any]]] = None) -> list[datetime.datetime]:
+    """Wann eine Automation ausgelöst hat. Bei jedem Lauf bekommt ihr Verlauf Einträge, bei denen sich nur
+    Attribute ändern („zuletzt ausgelöst“, „läuft gerade“ – die speichert der Recorder zwar nicht, wohl aber den
+    Zeitpunkt); Einträge kurz nacheinander gehören zu einem Lauf. Dazu die Läufe aus der Ablaufverfolgung."""
+    zeiten: list[datetime.datetime] = []
+    letzte: Optional[datetime.datetime] = None
+    for zeit in sorted(r["aktualisiert"] for r in rows if r["aktualisiert"] != r["zeit"]):
+        if letzte is None or (zeit - letzte).total_seconds() > 120:
+            zeiten.append(zeit)
+        letzte = zeit
+    for lauf in laeufe or []:
+        start = zeit_lesen((lauf.get("timestamp") or {}).get("start"))
+        if start is not None and not any(abs((start - z).total_seconds()) <= 120 for z in zeiten):
+            zeiten.append(start)
+    return sorted(zeiten)
+
+
+def _uhr(zeit: datetime.datetime, zone: datetime.tzinfo, tag: Optional[datetime.date] = None) -> str:
+    """„06:41“ – an einem anderen Tag als ``tag`` „Di 02.12. 06:41“."""
+    z = zeit.astimezone(zone)
+    if tag is not None and z.date() == tag:
+        return f"{z:%H:%M}"
+    return f"{WOCHENTAGE[z.weekday()]} {z:%d.%m. %H:%M}"
+
+
+def _halbe_stunde(zeit: datetime.datetime, zone: datetime.tzinfo, vorher: bool) -> str:
+    """Die halbe Stunde vor (oder nach) ``zeit`` – als Vorschlag für --von bzw. --bis."""
+    z = zeit.astimezone(zone)
+    minuten = z.hour * 60 + z.minute
+    minuten = (minuten // 30) * 30 if vorher else -(-minuten // 30) * 30
+    if not vorher and minuten == z.hour * 60 + z.minute:
+        minuten += 30
+    minuten = max(0, min(minuten, 23 * 60 + 30))
+    return f"{minuten // 60:02d}:{minuten % 60:02d}"
+
+
+def morgen_fenster(
+    von: str, bis: str, zone: datetime.tzinfo, tage: int, jetzt: datetime.datetime
+) -> list[tuple[datetime.datetime, datetime.datetime, datetime.datetime]]:
+    """Die Zeitfenster der letzten ``tage`` Morgen in der Zeitzone von Home Assistant, neuester zuerst:
+    (Anfang, Ende, geplantes Ende) – das Ende ist höchstens „jetzt“, wenn das Fenster noch läuft.
+    Liegt das heutige Fenster noch in der Zukunft, zählt es nicht mit."""
+    heute = jetzt.astimezone(zone).date()
+    zeit_von, zeit_bis = datetime.time.fromisoformat(von), datetime.time.fromisoformat(bis)
+    fenster = []
+    for zurueck in range(tage + 1):
+        tag = heute - datetime.timedelta(days=zurueck)
+        anfang = datetime.datetime.combine(tag, zeit_von, tzinfo=zone)
+        ende = datetime.datetime.combine(tag, zeit_bis, tzinfo=zone)
+        if ende <= anfang:
+            ende += datetime.timedelta(days=1)
+        if anfang > jetzt:
+            continue
+        fenster.append((anfang, min(ende, jetzt), ende))
+        if len(fenster) == tage:
+            break
+    return fenster
+
+
+def morgen_erklaeren(
+    fenster: tuple[datetime.datetime, datetime.datetime, datetime.datetime],
+    daten: dict[str, Any],
+    zone: datetime.tzinfo,
+) -> list[str]:
+    """Ein Morgen in Klartext: was die Alarmanlage, die Automation und die Kaffeemaschine getan haben – und
+    ein Urteil mit Tipp, wenn die Maschine nicht wie gewünscht anging.
+
+    ``daten``: anlagen {entity_id: Verlauf}, unscharf, maschine (Verlauf), automation (Verlauf mit Attributen),
+    laeufe (Ablaufverfolgung), namen {entity_id: Name}, von, bis, kandidaten {entity_id: Verlauf}.
+    """
+    anfang, ende, geplant = fenster
+    laeuft = ende < geplant
+    tag = anfang.astimezone(zone).date()
+    unscharf = str(daten["unscharf"])
+    von, bis = daten.get("von", STANDARD_VON), daten.get("bis", STANDARD_BIS)
+
+    def uhr(zeit: datetime.datetime) -> str:
+        return _uhr(zeit, zone, tag)
+
+    def im_fenster(zeit: datetime.datetime) -> bool:
+        return anfang <= zeit <= ende
+
+    def seit(row: dict[str, Any]) -> str:
+        # Der erste Eintrag im Verlauf kennt nur den Beginn der Abfrage – seit wann er wirklich gilt, nicht.
+        return ("spätestens seit " if row.get("anfang") else "seit ") + uhr(row["zeit"])
+
+    zeilen = [f"{WOCHENTAGE[tag.weekday()]} {tag:%d.%m.}" + (" (Zeitfenster läuft noch)" if laeuft else "") + ":"]
+
+    # Alarmanlage(n): Zustand zu Beginn, Wechsel im Fenster
+    echte: list[tuple[datetime.datetime, str]] = []  # (Zeit, Entität): echtes Unscharfschalten im Fenster
+    unechte: list[tuple[datetime.datetime, str, str]] = []  # (Zeit, Entität, vorher): aus „nicht verfügbar“ o. Ä.
+    schon_unscharf: list[datetime.datetime] = []  # seit wann, falls zu Beginn schon unscharf
+    ohne_verbindung: list[tuple[str, datetime.datetime]] = []  # Entitäten ohne Verbindung zu Beginn
+    scharf_geblieben: list[str] = []  # Zustände, die den ganzen Morgen blieben
+    spaeter: list[datetime.datetime] = []  # Unscharf erst nach dem Fenster, am selben Tag
+    ohne_daten: list[str] = []
+    for entity_id, rows in daten["anlagen"].items():
+        name = daten.get("namen", {}).get(entity_id)
+        kopf = f"  Alarmanlage {entity_id}" + (f" („{name}“)" if name and name != entity_id else "") + ": "
+        if not rows:
+            zeilen.append(kopf + "keine Daten im Verlauf (Recorder)")
+            ohne_daten.append(entity_id)
+            continue
+        teile = []
+        start = _zustand_um(rows, anfang)
+        wechsel = [(z, v, n) for z, v, n in _wechsel(rows) if im_fenster(z)]
+        if start is not None:
+            teile.append(f"{zustandsname(start['zustand'])} {seit(start)}")
+            if start["zustand"] == unscharf:
+                schon_unscharf.append(start["zeit"])
+            elif start["zustand"] in UNECHT:
+                ohne_verbindung.append((entity_id, start["zeit"]))
+            elif not wechsel:
+                scharf_geblieben.append(start["zustand"])
+        for zeit, vorher, nachher in wechsel:
+            text = f"{uhr(zeit)} → {zustandsname(nachher)}"
+            if nachher == unscharf:
+                if vorher in UNECHT:
+                    text += f" (aus {zustandsname(vorher)} – zählt nicht)"
+                    unechte.append((zeit, entity_id, vorher))
+                else:
+                    echte.append((zeit, entity_id))
+            teile.append(text)
+        if not wechsel:
+            teile.append("kein Wechsel im Zeitfenster")
+        spaeter += [
+            z for z, _, n in _wechsel(rows) if z > ende and z.astimezone(zone).date() == tag and n == unscharf
+        ]
+        zeilen.append(kopf + ", ".join(teile))
+
+    # Automation: ausgeschaltet? gelaufen? mit welchem Ergebnis?
+    auto_rows = daten.get("automation") or []
+    alle_ausloesungen = _ausloesungen(auto_rows, daten.get("laeufe"))
+    ausloesungen = [z for z in alle_ausloesungen if im_fenster(z)]
+    auto_start = _zustand_um(auto_rows, anfang)
+    aus_zeiten = [z for z, _, n in _wechsel(auto_rows) if im_fenster(z) and n == "off"]
+    war_aus = (auto_start is not None and auto_start["zustand"] == "off") or bool(aus_zeiten)
+    neustarts = [
+        z for z in _neustarts(auto_rows) if anfang - datetime.timedelta(minutes=NEUSTART_MINUTEN) <= z <= ende
+    ]
+
+    def lauf_zu(zeit: datetime.datetime) -> Optional[dict[str, Any]]:
+        for lauf in daten.get("laeufe") or []:
+            start = zeit_lesen((lauf.get("timestamp") or {}).get("start"))
+            if start is not None and abs((start - zeit).total_seconds()) <= 5:
+                return lauf
+        return None
+
+    laeufe_im_fenster = [(z, lauf_zu(z)) for z in ausloesungen]
+    if war_aus:
+        wann = (
+            seit(auto_start)
+            if auto_start is not None and auto_start["zustand"] == "off"
+            else f"ab {uhr(aus_zeiten[0])}"
+        )
+        auto_text = f"ausgeschaltet {wann}"
+    elif not auto_rows and not daten.get("automation_da", True):
+        auto_text = "nicht geladen"
+    elif not ausloesungen:
+        auto_text = "nicht gelaufen"
+    else:
+        auto_text = "; ".join(
+            f"lief um {uhr(z)}"
+            + (f" → {lauf_ergebnis(lauf, 'kaffee')[2]}" if lauf else " (Einzelheiten nicht mehr in der Ablaufverfolgung)")
+            for z, lauf in laeufe_im_fenster
+        )
+    zeilen.append(f"  Automation: {auto_text}")
+
+    # Kaffeemaschine: an? aus? ohne Verbindung?
+    m_rows = daten.get("maschine") or []
+    m_start = _zustand_um(m_rows, anfang)
+    m_wechsel = [(z, v, n) for z, v, n in _wechsel(m_rows) if im_fenster(z)]
+    an_zeiten = [z for z, _, n in m_wechsel if n == "on"]
+    durch_automation = [
+        z for z in an_zeiten if any(0 <= (z - a).total_seconds() <= EINSCHALT_MINUTEN * 60 for a in ausloesungen)
+    ]
+    pausen: list[tuple[datetime.datetime, Optional[datetime.datetime]]] = []
+    for index, row in enumerate(m_rows):
+        if row["zustand"] not in ("unavailable", "unknown"):
+            continue
+        pause_bis = m_rows[index + 1]["zeit"] if index + 1 < len(m_rows) else None
+        if row["zeit"] <= ende and (pause_bis is None or pause_bis >= anfang):
+            pausen.append((max(row["zeit"], anfang), None if pause_bis is None or pause_bis > ende else pause_bis))
+    if not m_rows:
+        m_text = "keine Daten im Verlauf (Recorder)"
+    else:
+        teile = []
+        if m_start is not None and m_start["zustand"] == "on":
+            teile.append(f"war schon an {seit(m_start)}")
+        for zeit, vorher, nachher in m_wechsel:
+            if nachher == "on":
+                teile.append(f"an um {uhr(zeit)} ({'durch die Automation' if zeit in durch_automation else 'von Hand oder per App'})")
+            elif nachher == "off" and vorher == "on":
+                teile.append(f"aus um {uhr(zeit)}")
+        if not teile:
+            teile.append("blieb aus")
+        if pausen:
+            teile.append(
+                "nicht verfügbar "
+                + ", ".join(f"{uhr(a)}–{uhr(b) if b else ('jetzt' if laeuft else uhr(ende))}" for a, b in pausen)
+                + " (keine Verbindung zu Home Connect)"
+            )
+        m_text = ", ".join(teile)
+    zeilen.append(f"  Kaffeemaschine: {m_text}")
+
+    # Urteil
+    hc = (
+        "Hilft: in Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect nachsehen (steht dort "
+        "eine Meldung zur Anmeldung?), und die Maschine im WLAN lassen (Standby, nicht am Netzschalter aus)."
+    )
+    if durch_automation:
+        urteil = f"✓ Alles gut: Die Kaffeemaschine ging um {uhr(durch_automation[0])} durch die Automation an."
+    elif war_aus:
+        urteil = (
+            "⚠ Die Automation war ausgeschaltet – deshalb blieb die Maschine aus. Einschalten: in Home Assistant "
+            f"unter Einstellungen → Automationen & Szenen den Schalter bei „{ALIAS}“ umlegen."
+        )
+    elif ohne_daten and not echte and not unechte and not schon_unscharf:
+        urteil = (
+            "? Ohne Verlauf der Alarmanlage lässt sich dieser Morgen nicht beurteilen – ist die Entität vom "
+            "Recorder ausgeschlossen oder erst seit Kurzem in Home Assistant?"
+        )
+    elif not echte and not unechte:
+        if schon_unscharf:
+            unscharf_seit = min(schon_unscharf)
+            if unscharf_seit.astimezone(zone).date() == tag:
+                urteil = (
+                    f"⚠ Die Alarmanlage wurde schon um {uhr(unscharf_seit)} unscharf geschaltet – vor dem "
+                    f"Zeitfenster ({von}–{bis} Uhr), deshalb blieb die Maschine aus."
+                )
+                if any(abs((a - unscharf_seit).total_seconds()) <= 5 for a in alle_ausloesungen):
+                    urteil += " Die Automation hat das gesehen und wegen der Uhrzeit nichts getan."
+                urteil += (
+                    " Soll die Maschine auch so früh angehen: "
+                    f"python3 installieren.py --von {_halbe_stunde(unscharf_seit, zone, vorher=True)}"
+                )
+            else:
+                urteil = (
+                    f"⚠ Die Alarmanlage war die ganze Nacht unscharf (seit {uhr(unscharf_seit)}) – morgens gab "
+                    "es kein Unscharfschalten, also nichts, worauf die Automation reagieren konnte."
+                )
+        elif ohne_verbindung and len(ohne_verbindung) == len(daten["anlagen"]):
+            entity_id, weg_seit = ohne_verbindung[0]
+            urteil = (
+                f"⚠ Home Assistant hatte keine Verbindung zur Alarmanlage ({entity_id} „nicht verfügbar“ seit "
+                f"{uhr(weg_seit)}) – das Unscharfschalten kam dort nicht an. Läuft die Zentrale bzw. ihre Integration?"
+            )
+        elif laeuft and not spaeter:
+            urteil = "→ Noch kein Unscharfschalten – das Zeitfenster läuft noch."
+        else:
+            zustand = zustandsname(scharf_geblieben[0]) if scharf_geblieben else "scharf"
+            urteil = f"⚠ Laut Home Assistant blieb die Alarmanlage den ganzen Morgen {zustand}"
+            if spaeter:
+                urteil += (
+                    f" – unscharf wurde sie erst um {uhr(min(spaeter))}, nach dem Zeitfenster (bis {bis} Uhr). "
+                    "Soll die Maschine dann noch angehen: "
+                    f"python3 installieren.py --bis {_halbe_stunde(min(spaeter), zone, vorher=False)}"
+                )
+            else:
+                urteil += " – das Unscharfschalten kam dort nicht an. Wird inzwischen über eine andere Entität unscharf geschaltet?"
+                andere = [
+                    f"{entity_id} {uhr(z)} → {zustandsname(n)}"
+                    for entity_id, rows in (daten.get("kandidaten") or {}).items()
+                    for z, _, n in _wechsel(rows)
+                    if im_fenster(z)
+                ][:6]
+                if andere:
+                    urteil += (
+                        " In der Zeit haben sich geändert: "
+                        + "; ".join(andere)
+                        + ". Passt eine davon: python3 installieren.py --alarmanlage <entity_id>"
+                    )
+                else:
+                    urteil += " (Keine andere Alarm-Entität hat sich in der Zeit geändert.)"
+    elif not echte:
+        zeit, _, vorher = unechte[0]
+        urteil = (
+            f"⚠ Das Unscharfschalten um {uhr(zeit)} kam aus {zustandsname(vorher)} – so meldet sich die Alarmanlage "
+            "nach einem Neustart der Zentrale, ihrer Integration oder von Home Assistant. Solche Wechsel übergeht "
+            "die Automation absichtlich, damit die Maschine nicht bei jedem Neustart angeht. Passiert das öfter, "
+            "verliert Home Assistant morgens die Verbindung zur Alarmanlage – dann dort nachsehen."
+        )
+    elif not ausloesungen:
+        zeit, entity_id = echte[0]
+        nahe = [n for n in neustarts if abs((n - zeit).total_seconds()) <= NEUSTART_MINUTEN * 60]
+        if nahe:
+            urteil = (
+                f"⚠ Die Alarmanlage wurde um {uhr(zeit)} unscharf, aber Home Assistant startete um {uhr(nahe[0])} "
+                "gerade neu (Update oder Neustart?) – in dem Moment lief keine Automation."
+            )
+        else:
+            urteil = (
+                f"⚠ Die Alarmanlage wurde um {uhr(zeit)} unscharf, die Automation lief aber nicht. Prüfe in Home "
+                f"Assistant (Einstellungen → Automationen & Szenen → „{ALIAS}“), ob der Auslöser noch auf "
+                f"{entity_id} → „{unscharf}“ steht – oder lass das Skript einmal ohne Optionen laufen, das setzt "
+                "die Automation neu."
+            )
+    else:
+        zeit, lauf = laeufe_im_fenster[-1]
+        trace = (lauf or {}).get("trace") or {}
+        fehler = (lauf or {}).get("error")
+        m_bei_lauf = _zustand_um(m_rows, zeit)
+        if lauf and fehler:
+            urteil = f"⚠ Die Automation lief um {uhr(zeit)}, das Einschalten schlug fehl: {fehler}. {hc}"
+        elif lauf and _ergebnis(trace, "condition/1").get("result") is False:
+            seit = f" seit {uhr(m_bei_lauf['zeit'])}" if m_bei_lauf is not None and m_bei_lauf["zustand"] == "on" else ""
+            urteil = (
+                f"⚠ Die Automation lief um {uhr(zeit)}, hielt die Maschine aber für eingeschaltet (Home Connect "
+                f"meldete „an“{seit}) und tat deshalb nichts. Stimmt das nicht, hilft meist: die Maschine am Gerät "
+                "aus- und wieder einschalten oder die Integration Home Connect neu laden."
+            )
+        elif lauf and _ergebnis(trace, "condition/0").get("result") is False:
+            urteil = (
+                f"⚠ Die Automation hielt {uhr(zeit)} für außerhalb des Zeitfensters {von}–{bis} Uhr – stimmt die "
+                "Zeitzone von Home Assistant (Einstellungen → System → Allgemein)?"
+            )
+        elif m_bei_lauf is not None and m_bei_lauf["zustand"] in ("unavailable", "unknown"):
+            urteil = (
+                f"⚠ Die Automation lief um {uhr(zeit)}, aber die Kaffeemaschine war in Home Assistant gerade "
+                "„nicht verfügbar“ (keine Verbindung zu Home Connect) – Home Assistant hat den Einschaltbefehl "
+                f"deshalb verworfen, ohne einen Fehler zu melden. {hc}"
+            )
+        elif an_zeiten:
+            urteil = (
+                f"⚠ Die Automation lief um {uhr(zeit)}, die Maschine ging aber erst um {uhr(an_zeiten[0])} an – "
+                f"von Hand oder per App. Den Einschaltbefehl der Automation hat Home Connect nicht umgesetzt. {hc}"
+            )
+        else:
+            urteil = (
+                f"⚠ Die Automation lief um {uhr(zeit)} und Home Assistant hat den Einschaltbefehl an Home Connect "
+                "gegeben, die Maschine meldete sich aber nicht als an. Ist sie im WLAN (Standby, nicht am "
+                "Netzschalter aus)? Ist der Fernstart in der Home-Connect-App erlaubt? Lässt sie sich dort einschalten?"
+            )
+            if not lauf:
+                urteil += " (Einzelheiten dieses Laufs stehen nicht mehr in der Ablaufverfolgung.)"
+    zeilen.append(f"  {urteil}")
+    return zeilen
+
+
+def automation_zustand(zustaende: dict[str, dict[str, Any]], automation_id: str = AUTOMATION_ID) -> Optional[dict[str, Any]]:
+    """Der Zustand unserer Automation (automation.…) aus den geladenen Zuständen – oder None."""
+    for entity_id, zustand in zustaende.items():
+        if entity_id.startswith("automation.") and (zustand.get("attributes") or {}).get("id") == automation_id:
+            return zustand
+    return None
+
+
+def morgen_bericht(
+    ha: HomeAssistant,
+    haupt: dict[str, Any],
+    zustaende: dict[str, dict[str, Any]],
+    zone: datetime.tzinfo,
+    tage: int,
+    jetzt: datetime.datetime,
+) -> list[str]:
+    """Die letzten Morgen aus dem Verlauf von Home Assistant, in Klartext – siehe morgen_erklaeren."""
+    anlagen = [a for a in (haupt.get("alarmanlagen") or []) if isinstance(a, str)]
+    maschine = haupt["kaffeemaschine"]
+    von = haupt.get("von") or uhrzeit(STANDARD_VON)
+    bis = haupt.get("bis") or uhrzeit(STANDARD_BIS)
+    fenster = morgen_fenster(von, bis, zone, tage, jetzt)
+    if not fenster:
+        return []
+    # Einen Tag vor dem ersten Morgen anfangen: so steht auch dort, seit wann die Anlage scharf war (der Abend
+    # davor) – der allererste Eintrag im Verlauf trägt nämlich nur den Beginn der Abfrage als Zeit.
+    ab = fenster[-1][0] - datetime.timedelta(days=1)
+    automation = automation_zustand(zustaende)
+    rows = verlauf(ha, anlagen + [maschine], ab, jetzt)
+    auto_rows: list[dict[str, Any]] = []
+    if automation is not None:
+        auto_rows = verlauf(ha, [automation["entity_id"]], ab, jetzt, alles=True)[automation["entity_id"]]
+    try:
+        traces = laeufe(ha, AUTOMATION_ID)
+    except Abbruch:
+        traces = []
+    daten: dict[str, Any] = {
+        "anlagen": {a: rows.get(a, []) for a in anlagen},
+        "unscharf": haupt.get("unscharf") or STANDARD_UNSCHARF,
+        "maschine": rows.get(maschine, []),
+        "automation": auto_rows,
+        "automation_da": automation is not None,
+        "laeufe": traces,
+        "namen": {entity_id: name_von(zustand) for entity_id, zustand in zustaende.items()},
+        "von": von[:5],
+        "bis": bis[:5],
+        "kandidaten": {},
+    }
+    # Blieb die Alarmanlage an einem Morgen stumm, lohnt ein Blick auf andere Entitäten, die nach Alarm klingen.
+    stumm = any(
+        not any(f_anfang <= z <= f_ende for a in anlagen for z, _, _ in _wechsel(rows.get(a, [])))
+        for f_anfang, f_ende, _ in fenster
+    )
+    if stumm:
+        andere = [entity_id for entity_id, _ in kandidaten_alarmanlage(zustaende) if entity_id not in anlagen][:8]
+        if andere:
+            try:
+                daten["kandidaten"] = verlauf(ha, andere, ab, jetzt)
+            except Abbruch:
+                pass
+    kopf = (
+        f"Die letzten {len(fenster)} Morgen" if len(fenster) > 1 else "Der letzte Morgen"
+    ) + f" (Zeitfenster {von[:5]}–{bis[:5]} Uhr):"
+    zeilen = [kopf]
+    for eintrag in fenster:
+        zeilen += morgen_erklaeren(eintrag, daten, zone)
+    return zeilen
+
+
+def home_connect_status(ha: HomeAssistant) -> str:
+    """Ein Satz zum Zustand der Home-Connect-Integration: geladen, Fehler, Anmeldung nötig, Reparaturhinweis."""
+    hinweise: list[str] = []
+    try:
+        ws = WebSocket(ha.url, ha.token)
+    except Abbruch as fehler:
+        return f"Home Connect: Zustand nicht abrufbar ({fehler})"
+    try:
+        try:
+            eintraege = [
+                e for e in ws.befehl(type="config_entries/get") or [] if e.get("domain") in HOME_CONNECT_DOMAINS
+            ]
+        except Abbruch as fehler:
+            return f"Home Connect: Zustand nicht abrufbar ({fehler})"
+        try:
+            for ablauf in ws.befehl(type="config_entries/flow/progress") or []:
+                if isinstance(ablauf, dict) and ablauf.get("handler") in HOME_CONNECT_DOMAINS:
+                    quelle = str((ablauf.get("context") or {}).get("source"))
+                    hinweise.append(
+                        "verlangt eine neue Anmeldung" if quelle.startswith("reauth") else f"wartet auf Eingaben ({quelle})"
+                    )
+        except Abbruch:
+            pass
+        try:
+            for problem in (ws.befehl(type="repairs/list_issues") or {}).get("issues") or []:
+                if isinstance(problem, dict) and problem.get("domain") in HOME_CONNECT_DOMAINS and not problem.get("ignored"):
+                    hinweise.append(f"Reparaturhinweis „{problem.get('translation_key')}“")
+        except Abbruch:
+            pass
+    finally:
+        ws.schliessen()
+    if not eintraege:
+        return "⚠ Home Connect: nicht eingerichtet – Anleitung: " + HOME_CONNECT_ANLEITUNG
+    teile = []
+    for eintrag in eintraege:
+        zustand = str(eintrag.get("state"))
+        text = f"„{eintrag.get('title')}“ " + (
+            "deaktiviert" if eintrag.get("disabled_by") else EINTRAGSZUSTAENDE.get(zustand, zustand)
+        )
+        if eintrag.get("reason"):
+            text += f" – {eintrag['reason']}"
+        teile.append(text)
+    gut = all(e.get("state") == "loaded" and not e.get("disabled_by") for e in eintraege) and not hinweise
+    zeile = ("" if gut else "⚠ ") + "Home Connect: " + "; ".join(teile + hinweise)
+    if not gut:
+        zeile += " → In Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect nachsehen."
+    return zeile
+
+
+def pruefung(
+    ha: HomeAssistant,
+    zustaende: dict[str, dict[str, Any]],
+    zone: Optional[datetime.tzinfo] = None,
+    tage: int = MORGEN,
+) -> str:
+    """Erklärt in Klartext, was die Automationen getan haben: Stand jetzt, die letzten Morgen aus dem Verlauf,
+    das Licht und die letzten Läufe beider Automationen."""
     haupt = uebernehmen(vorhandene_automation(ha) or {})
     if not haupt.get("kaffeemaschine"):
         return (
@@ -1580,15 +2167,44 @@ def pruefung(ha: HomeAssistant, zustaende: dict[str, dict[str, Any]]) -> str:
         )
     licht_einst = licht_uebernehmen(vorhandene_automation(ha, LICHT_AUTOMATION_ID) or {})
     jetzt = datetime.datetime.now().astimezone()
+    zone = zone or jetzt.tzinfo or datetime.timezone.utc
+    heute = jetzt.astimezone(zone).date()
 
     def seit(zustand: Optional[dict[str, Any]]) -> str:
         zeit = zeit_lesen((zustand or {}).get("last_changed"))
-        return f" (seit {zeit:%H:%M})" if zeit else ""
+        return f" (seit {_uhr(zeit, zone, heute)})" if zeit else ""
 
     kaffeemaschine = haupt["kaffeemaschine"]
     maschine = zustaende.get(kaffeemaschine)
-    zeilen = ["Prüfung – Stand jetzt:", f"  Kaffeemaschine {kaffeemaschine}: {an_aus(maschine)}{seit(maschine)}"]
+    zeilen = ["Prüfung – Stand jetzt:"]
+    automation = automation_zustand(zustaende)
+    if automation is None:
+        zeilen.append(f"  ⚠ Automation „{ALIAS}“: nicht geladen – in Home Assistant unter Einstellungen → Automationen nachsehen")
+    else:
+        ausgeloest = zeit_lesen((automation.get("attributes") or {}).get("last_triggered"))
+        zeilen.append(
+            f"  Automation „{ALIAS}“: "
+            + ("eingeschaltet" if automation.get("state") == "on" else "⚠ AUSGESCHALTET – so läuft sie nicht")
+            + (f", zuletzt ausgelöst {_uhr(ausgeloest, zone, heute)}" if ausgeloest else ", noch nie ausgelöst")
+        )
+    for anlage in haupt.get("alarmanlagen") or []:
+        zustand = zustaende.get(anlage)
+        if zustand is None:
+            zeilen.append(f"  ⚠ Alarmanlage {anlage}: gibt es in Home Assistant nicht (mehr)")
+        else:
+            zeilen.append(f"  Alarmanlage {anlage} („{name_von(zustand)}“): {zustandsname(zustand.get('state'))}{seit(zustand)}")
+    zeilen.append(f"  Kaffeemaschine {kaffeemaschine}: {an_aus(maschine)}{seit(maschine)}")
+    zeilen.append("  " + home_connect_status(ha))
 
+    try:
+        morgen = morgen_bericht(ha, haupt, zustaende, zone, tage, jetzt)
+    except Abbruch as fehler:
+        morgen = [f"Die letzten Morgen: Verlauf nicht abrufbar ({fehler})"]
+    if morgen:
+        zeilen += [""] + morgen
+
+    zeilen.append("")
+    zeilen.append("Licht an der Maschine:")
     licht = licht_einst.get("licht")
     dunkel = licht_einst.get("dunkel")
     grenze = licht_einst.get("dunkel_unter", STANDARD_DUNKEL_UNTER)
@@ -1649,7 +2265,7 @@ def pruefung(ha: HomeAssistant, zustaende: dict[str, dict[str, Any]]) -> str:
             zeilen.append(f"Letzte Läufe „{alias}“: nicht abrufbar ({fehler})")
             continue
         zeilen.append(f"Letzte Läufe „{alias}“:")
-        zeilen += [lauf_erklaeren(lauf, art, grenze if art == "licht" else None) for lauf in runs] or [
+        zeilen += [lauf_erklaeren(lauf, art, grenze if art == "licht" else None, zone) for lauf in runs] or [
             "  (noch keiner)"
         ]
     return "\n".join(zeilen)
@@ -4087,9 +4703,17 @@ def argumente(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--pruefen",
         action="store_true",
         help=(
-            "Nur prüfen, ob die Automationen tun, was sie sollen: aktuelle Zustände, Alter des "
-            "Helligkeitswerts und die letzten Läufe in Klartext – nichts ändern"
+            "Nur prüfen, ob die Automationen tun, was sie sollen: Stand jetzt, die letzten Morgen aus dem "
+            "Verlauf (wann unscharf, lief die Automation, ging die Maschine an – mit Urteil), Licht und die "
+            "letzten Läufe in Klartext – nichts ändern"
         ),
+    )
+    parser.add_argument(
+        "--tage",
+        type=anzahl_tage,
+        default=MORGEN,
+        metavar="ANZAHL",
+        help=f"Für --pruefen: so viele Morgen zurückschauen (Standard {MORGEN}, höchstens {MAX_MORGEN})",
     )
     parser.add_argument(
         "--probelauf",
@@ -4279,7 +4903,7 @@ def _einrichten(ha: HomeAssistant, args: argparse.Namespace, interaktiv: bool) -
         print(diagnose_ausfuehrlich(ha.register(), zustaende))
         return 0
     if args.pruefen:
-        print(pruefung(ha, zustaende))
+        print(pruefung(ha, zustaende, zeitzone(info.get("time_zone")), args.tage))
         return 0
     if args.dashboard_zeigen:
         ws = WebSocket(ha.url, ha.token)
