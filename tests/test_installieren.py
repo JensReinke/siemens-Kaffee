@@ -4621,7 +4621,27 @@ async def test_pruefen_zeigt_home_connect_fehler_und_laedt_neu(
     assert "✓ Home Connect „Home Connect“ neu geladen." in zeilen
     assert "  Home Connect: „Home Connect“ geladen" in zeilen
     assert any(z.startswith(f"  Kaffeemaschine {KAFFEEMASCHINE}: aus (seit ") for z in zeilen)
+    assert installieren.MASCHINE_OFFLINE not in ausgabe
+    assert "Aus dem Protokoll von Home Assistant:" not in ausgabe
     assert len(gespeicherte_automationen(home_assistant)) == 1  # nichts an der Automation geändert
+
+    # Integration geladen, aber die Maschine selbst ohne Verbindung (wie bei Jens nach dem Neuladen): dann liegt es
+    # an der Maschine – das sagt --pruefen, und zeigt trotzdem das Protokoll (darin steht noch der alte Fehler).
+    maschine_verfuegbar(home_assistant, False)
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--pruefen", "--tage", "1"
+    )
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    assert any(z.startswith(f"  Kaffeemaschine {KAFFEEMASCHINE}: nicht verfügbar (seit ") for z in zeilen)
+    kaffee = next(i for i, z in enumerate(zeilen) if z.startswith(f"  Kaffeemaschine {KAFFEEMASCHINE}:"))
+    assert zeilen[kaffee + 1 : kaffee + 4] == [
+        "  Home Connect: „Home Connect“ geladen",
+        "  " + installieren.MASCHINE_OFFLINE,
+        "    Aus dem Protokoll von Home Assistant:",
+    ]
+    # Zweimal passiert (erstes Neuladen und der vergebliche Versuch) – das Systemprotokoll zählt mit.
+    assert zeilen[kaffee + 4].endswith("] Error setting up entry Home Connect for home_connect (2×)")
 
 
 async def test_pruefen_liest_die_protokolldatei(

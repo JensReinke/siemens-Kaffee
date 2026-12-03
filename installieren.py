@@ -2241,9 +2241,22 @@ def home_connect_neu_laden(ha: HomeAssistant) -> list[str]:
     return zeilen
 
 
-def home_connect_status(ha: HomeAssistant, zone: Optional[datetime.tzinfo] = None) -> list[str]:
+MASCHINE_OFFLINE = (
+    "⚠ Home Connect ist geladen, aber die Kaffeemaschine ist „nicht verfügbar“ – Home Connect meldet sie als nicht "
+    "verbunden. Die Maschine selbst hat also keine Verbindung (WLAN). Nachsehen: in der Home-Connect-App auf dem "
+    "Handy (ist sie dort verbunden?) und am Gerät im Menü Home Connect. Hilft oft: die Maschine 30 Sekunden vom "
+    "Strom trennen und wieder einschalten – sobald sie wieder online ist, zeigt Home Assistant sie von selbst "
+    "wieder als „aus“ oder „an“."
+)
+
+
+def home_connect_status(
+    ha: HomeAssistant, zone: Optional[datetime.tzinfo] = None, maschine_offline: bool = False
+) -> list[str]:
     """Zum Zustand der Home-Connect-Integration: eine Zeile (geladen, Fehler, Anmeldung nötig, Reparaturhinweis)
-    – und wenn etwas nicht stimmt, darunter die letzten Meldungen dazu aus dem Protokoll von Home Assistant."""
+    – und wenn etwas nicht stimmt, darunter die letzten Meldungen dazu aus dem Protokoll von Home Assistant.
+    Ist die Integration geladen, die Kaffeemaschine aber „nicht verfügbar“ (``maschine_offline``), fehlt der
+    Maschine selbst die Verbindung – auch das wird erklärt, samt Protokoll."""
     zone = zone or datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc
     hinweise: list[str] = []
     protokoll: list[dict[str, Any]] = []
@@ -2300,9 +2313,12 @@ def home_connect_status(ha: HomeAssistant, zone: Optional[datetime.tzinfo] = Non
             " → Neu laden: python3 installieren.py --home-connect-neu-laden (oder in Home Assistant unter "
             "Einstellungen → Geräte & Dienste → Home Connect nachsehen)."
         )
-    if gut:
-        return [zeile]
-    return [zeile] + ["  " + z for z in home_connect_protokoll(ha, zone, protokoll)]
+    zeilen = [zeile]
+    if gut and maschine_offline:
+        zeilen.append(MASCHINE_OFFLINE)
+    if gut and not maschine_offline:
+        return zeilen
+    return zeilen + ["  " + z for z in home_connect_protokoll(ha, zone, protokoll)]
 
 
 def pruefung(
@@ -2348,7 +2364,8 @@ def pruefung(
         else:
             zeilen.append(f"  Alarmanlage {anlage} („{name_von(zustand)}“): {zustandsname(zustand.get('state'))}{seit(zustand)}")
     zeilen.append(f"  Kaffeemaschine {kaffeemaschine}: {an_aus(maschine)}{seit(maschine)}")
-    zeilen += ["  " + z for z in home_connect_status(ha, zone)]
+    maschine_offline = (maschine or {}).get("state") in ("unavailable", "unknown")
+    zeilen += ["  " + z for z in home_connect_status(ha, zone, maschine_offline)]
 
     try:
         morgen = morgen_bericht(ha, haupt, zustaende, zone, tage, jetzt)
