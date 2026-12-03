@@ -95,7 +95,8 @@ genau einen Ersatz, übernimmt das Skript ihn von selbst. Nützliche Optionen
 | `--probelauf` | Löst die Automation nach dem Einrichten einmal aus – die Kaffeemaschine geht wirklich an und danach wieder aus (`--anlassen` lässt sie an). Mit `--licht` zeigt der Probelauf auch, ob das Licht mitgeht. |
 | `--nur-anzeigen` | Zeigt nur, was eingerichtet würde, ändert nichts. |
 | `--diagnose` | Zeigt nur, was Home Assistant über Home Connect und Hausgeräte weiß (Integrationen mit Zustand, Geräte, alle Entitäten), zur Fehlersuche. |
-| `--pruefen` | Erklärt in Klartext, warum das Licht gerade an oder aus ist: Zustand von Kaffeemaschine, Licht und Helligkeitssensor (mit Alter des Messwerts) und die letzten Läufe beider Automationen aus der Ablaufverfolgung von Home Assistant. Ändert nichts. |
+| `--pruefen` | Erklärt in Klartext, was die Automationen getan haben: Stand jetzt (Automation, Alarmanlage, Kaffeemaschine, Home Connect), die letzten drei Morgen aus dem Verlauf von Home Assistant – wann die Alarmanlage unscharf wurde, ob die Automation lief, ob die Maschine anging, mit Urteil und Tipp –, das Licht mit Helligkeitssensor und die letzten Läufe aus der Ablaufverfolgung. Ändert nichts. |
+| `--tage 7` | Für `--pruefen`: so viele Morgen zurückschauen (Standard 3, höchstens 10). |
 | `--von 6:00 --bis 10:00` | Anderes Zeitfenster. |
 | `--alarmanlage …`, `--kaffeemaschine …` | Entitäts-IDs vorgeben statt suchen zu lassen; `--alarmanlage` auch mehrfach, eine deaktivierte Entität wird dabei aktiviert. |
 | `--unscharf Unscharf` | Zustand, der „unscharf“ bedeutet, wenn die Alarmanlage keine Alarmzentrale ist. |
@@ -306,7 +307,11 @@ vorbei), und schalte sie wieder unscharf – die Kaffeemaschine sollte angehen.
 Danach das Zeitfenster wieder auf 05:00 bis 09:00 Uhr zurückstellen.
 
 Warum die Automation (nicht) gelaufen ist, zeigt ihre **Ablaufverfolgung**
-(Automation öffnen → Menü ⋮ → Ablaufverfolgung).
+(Automation öffnen → Menü ⋮ → Ablaufverfolgung) – oder in Klartext
+`python3 installieren.py --pruefen`: Für jeden der letzten Morgen steht da, wann die
+Alarmanlage unscharf wurde, ob die Automation lief und ob die Maschine anging, samt
+Urteil (etwa „vor dem Zeitfenster unscharf geschaltet“ oder „Home Connect war nicht
+verbunden“).
 
 ## Gut zu wissen
 
