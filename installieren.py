@@ -159,8 +159,10 @@ KAFFEEMASCHINE = re.compile(
 # Integrationen, über die Hausgeräte von Siemens/Bosch in Home Assistant kommen.
 HOME_CONNECT_DOMAINS = ("home_connect", "home_connect_alt")
 HOME_CONNECT_WOERTER = ("home_connect", "home connect", "homeconnect")  # woran man Protokollzeilen zu Home Connect erkennt
-PROTOKOLL_EINTRAEGE = 2  # so viele Meldungen aus dem Protokoll zeigen …
+PROTOKOLL_EINTRAEGE = 2  # so viele Meldungen aus dem Protokoll zeigt --pruefen …
 PROTOKOLL_ZEILEN = 5  # … mit so vielen Zeilen Fehlertext (Ende des Tracebacks) je Meldung
+PROTOKOLL_ALLE = 8  # --protokoll zeigt mehr Meldungen …
+PROTOKOLL_ZEILEN_ALLE = 8  # … und mehr Fehlertext je Meldung
 PROTOKOLL_STUFEN = ("WARNING", "ERROR", "CRITICAL")
 # Eine Zeile der Protokolldatei: „2026-12-02 10:19:33.123 ERROR (MainThread) [homeassistant.config_entries] Meldung“
 PROTOKOLL_MUSTER = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? (\w+) \((.*?)\) \[(\S+)\] (.*)$")
@@ -2169,23 +2171,59 @@ def protokolldatei_eintraege(text: str, zone: datetime.tzinfo) -> list[dict[str,
 
 
 def protokoll_zeilen(
-    eintraege: list[dict[str, Any]], zone: datetime.tzinfo, jetzt: Optional[datetime.datetime] = None
+    eintraege: list[dict[str, Any]],
+    zone: datetime.tzinfo,
+    jetzt: Optional[datetime.datetime] = None,
+    hoechstens: int = PROTOKOLL_EINTRAEGE,
+    zeilen_je: int = PROTOKOLL_ZEILEN,
 ) -> list[str]:
-    """Die letzten Meldungen zu Home Connect, lesbar: Zeit, Stufe, Quelle und Text – darunter das Ende des
-    Fehlertexts, denn die letzte Zeile eines Tracebacks sagt, was schiefging."""
+    """Die letzten (höchstens ``hoechstens``) Meldungen zu Home Connect, lesbar: Zeit, Stufe, Quelle und Text –
+    darunter das Ende des Fehlertexts (``zeilen_je`` Zeilen), denn die letzte Zeile eines Tracebacks sagt, was
+    schiefging."""
     nie = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
     passende = sorted((e for e in eintraege if _betrifft_home_connect(e)), key=lambda e: e["zeit"] or nie)
     heute = (jetzt or datetime.datetime.now(datetime.timezone.utc)).astimezone(zone).date()
     zeilen: list[str] = []
-    for e in passende[-PROTOKOLL_EINTRAEGE:]:
+    for e in passende[-hoechstens:]:
         wann = _uhr(e["zeit"], zone, heute) if e["zeit"] else "unbekannte Zeit"
         kopf = f"{wann} {e['level']} [{e['name']}] {e['message']}"
         if e.get("anzahl", 1) > 1:
             kopf += f" ({e['anzahl']}×)"
         zeilen.append(kopf)
         fehlertext = [z.strip() for z in e["exception"].splitlines() if z.strip()]
-        zeilen += ["    " + z for z in fehlertext[-PROTOKOLL_ZEILEN:]]
+        zeilen += ["    " + z for z in fehlertext[-zeilen_je:]]
     return zeilen
+
+
+def protokoll_anzeigen(ha: HomeAssistant, zone: datetime.tzinfo) -> list[str]:
+    """--protokoll: die Meldungen zu Home Connect aus dem Protokoll von Home Assistant seit dem letzten Neustart –
+    aus der Protokolldatei (vollständig), sonst aus dem Systemprotokoll (die letzten 50 Meldungen)."""
+    eintraege: list[dict[str, Any]] = []
+    quelle = "Protokolldatei"
+    try:
+        status, text = ha.anfrage("GET", "/api/error_log")
+    except Abbruch as fehler:
+        return [f"Protokoll von Home Assistant nicht abrufbar ({fehler})"]
+    if status == 200:
+        eintraege = protokolldatei_eintraege(text, zone)
+    if not eintraege:
+        quelle = "Systemprotokoll"
+        try:
+            ws = WebSocket(ha.url, ha.token)
+        except Abbruch as fehler:
+            return [f"Protokoll von Home Assistant nicht abrufbar ({fehler})"]
+        try:
+            eintraege = protokoll_eintraege(ws)
+        except Abbruch:
+            eintraege = []
+        finally:
+            ws.schliessen()
+    zeilen = protokoll_zeilen(eintraege, zone, hoechstens=PROTOKOLL_ALLE, zeilen_je=PROTOKOLL_ZEILEN_ALLE)
+    if not zeilen:
+        return ["Im Protokoll von Home Assistant steht nichts zu Home Connect (seit dem letzten Neustart)."]
+    return [f"Meldungen zu Home Connect im Protokoll von Home Assistant ({quelle}, seit dem letzten Neustart):"] + [
+        "  " + z for z in zeilen
+    ]
 
 
 def home_connect_protokoll(ha: HomeAssistant, zone: datetime.tzinfo, eintraege: list[dict[str, Any]]) -> list[str]:
@@ -4887,6 +4925,14 @@ def argumente(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help=f"Für --pruefen: so viele Morgen zurückschauen (Standard {MORGEN}, höchstens {MAX_MORGEN})",
     )
     parser.add_argument(
+        "--protokoll",
+        action="store_true",
+        help=(
+            "Nur die Meldungen zu Home Connect aus dem Protokoll von Home Assistant zeigen (Fehler und Warnungen "
+            "seit dem letzten Neustart, mit Fehlertext) – nichts ändern"
+        ),
+    )
+    parser.add_argument(
         "--home-connect-neu-laden",
         action="store_true",
         help=(
@@ -5081,6 +5127,9 @@ def _einrichten(ha: HomeAssistant, args: argparse.Namespace, interaktiv: bool) -
     zustaende = {z["entity_id"]: z for z in ha.get_json("/api/states")}
     if args.diagnose:
         print(diagnose_ausfuehrlich(ha.register(), zustaende))
+        return 0
+    if args.protokoll:
+        print("\n".join(protokoll_anzeigen(ha, zeitzone(info.get("time_zone")))))
         return 0
     if args.home_connect_neu_laden:
         for zeile in home_connect_neu_laden(ha):

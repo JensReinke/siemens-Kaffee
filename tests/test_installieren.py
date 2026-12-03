@@ -4643,6 +4643,15 @@ async def test_pruefen_zeigt_home_connect_fehler_und_laedt_neu(
     # Zweimal passiert (erstes Neuladen und der vergebliche Versuch) – das Systemprotokoll zählt mit.
     assert zeilen[kaffee + 4].endswith("] Error setting up entry Home Connect for home_connect (2×)")
 
+    # --protokoll: ohne Protokolldatei aus dem Systemprotokoll, mit mehr Fehlertext
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token, "--protokoll")
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    assert "Meldungen zu Home Connect im Protokoll von Home Assistant (Systemprotokoll, seit dem letzten Neustart):" in zeilen
+    assert any(z.endswith("] Error setting up entry Home Connect for home_connect (2×)") for z in zeilen)
+    assert "      ValueError: Kaputt: die Home-Connect-Server antworten nicht" in zeilen
+    assert len(gespeicherte_automationen(home_assistant)) == 1
+
 
 async def test_pruefen_liest_die_protokolldatei(
     home_assistant: HomeAssistant,
@@ -4678,3 +4687,22 @@ async def test_pruefen_liest_die_protokolldatei(
         '          File "/usr/src/homeassistant/homeassistant/components/home_connect/__init__.py", line 88, in async_setup_entry',
     ]
     assert "          aiohomeconnect.model.error.HomeConnectRequestError: Unable to reach Home Connect servers" in zeilen
+
+    # --protokoll zeigt dieselbe Meldung mit dem ganzen Traceback – auch wenn Home Connect wieder läuft.
+    stoerung["fehler"] = None
+    await home_assistant.config_entries.async_reload(eintrag.entry_id)
+    await home_assistant.async_block_till_done()
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token, "--protokoll")
+    assert code == 0, fehler
+    assert ausgabe.splitlines()[-10:] == [
+        "Meldungen zu Home Connect im Protokoll von Home Assistant (Protokolldatei, seit dem letzten Neustart):",
+        "  Mi 02.12. 10:19 ERROR [homeassistant.config_entries] Error setting up entry Home Connect for home_connect",
+        "      Traceback (most recent call last):",
+        '      File "/usr/src/homeassistant/homeassistant/config_entries.py", line 777, in async_setup',
+        "      result = await component.async_setup_entry(hass, self)",
+        '      File "/usr/src/homeassistant/homeassistant/components/home_connect/__init__.py", line 88, in async_setup_entry',
+        "      await coordinator.async_setup()",
+        '      File "/usr/src/homeassistant/homeassistant/components/home_connect/coordinator.py", line 300, in async_setup',
+        "      appliances = await self.client.get_home_appliances()",
+        "      aiohomeconnect.model.error.HomeConnectRequestError: Unable to reach Home Connect servers",
+    ]

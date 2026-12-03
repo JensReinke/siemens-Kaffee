@@ -97,6 +97,7 @@ genau einen Ersatz, übernimmt das Skript ihn von selbst. Nützliche Optionen
 | `--diagnose` | Zeigt nur, was Home Assistant über Home Connect und Hausgeräte weiß (Integrationen mit Zustand, Geräte, alle Entitäten), zur Fehlersuche. |
 | `--pruefen` | Erklärt in Klartext, was die Automationen getan haben: Stand jetzt (Automation, Alarmanlage, Kaffeemaschine, Home Connect), die letzten drei Morgen aus dem Verlauf von Home Assistant – wann die Alarmanlage unscharf wurde, ob die Automation lief, ob die Maschine anging, mit Urteil und Tipp –, das Licht mit Helligkeitssensor und die letzten Läufe aus der Ablaufverfolgung. Stimmt mit Home Connect etwas nicht oder ist die Maschine „nicht verfügbar“, stehen auch die letzten Meldungen dazu aus dem Protokoll von Home Assistant da. Ändert nichts. |
 | `--tage 7` | Für `--pruefen`: so viele Morgen zurückschauen (Standard 3, höchstens 10). |
+| `--protokoll` | Zeigt nur die Meldungen zu Home Connect aus dem Protokoll von Home Assistant (Fehler und Warnungen seit dem letzten Neustart, mit Fehlertext), zur Fehlersuche. Ändert nichts. |
 | `--home-connect-neu-laden` | Lädt die Home-Connect-Integration in Home Assistant neu (wie dort ⋮ → Neu laden) und prüft danach wie `--pruefen`. Hilft, wenn Home Connect „Fehler beim Einrichten“ meldet und die Kaffeemaschine „nicht verfügbar“ ist. |
 | `--von 6:00 --bis 10:00` | Anderes Zeitfenster. |
 | `--alarmanlage …`, `--kaffeemaschine …` | Entitäts-IDs vorgeben statt suchen zu lassen; `--alarmanlage` auch mehrfach, eine deaktivierte Entität wird dabei aktiviert. |
