@@ -27,6 +27,7 @@ import yaml
 from aiohttp.test_utils import TestClient
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.auth import auth_provider_from_config
+from homeassistant.components.api import APIErrorLog
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.button import ButtonEntity
 from homeassistant.components.number import NumberEntity
@@ -141,6 +142,7 @@ async def home_connect_einrichten(
     deaktiviert: set[str] = frozenset(),
     deaktivierte_schalter: set[tuple[str, str]] = frozenset(),
     konrad: "Konrad | None" = None,
+    stoerung: dict[str, Any] | None = None,
 ) -> MockConfigEntry:
     """Spielt Home Connect nach: Gerätename → (Modell, weitere Entitäten des Geräts).
 
@@ -151,7 +153,8 @@ async def home_connect_einrichten(
     deaktiviert sind; ``deaktivierte_schalter`` (Gerät, Schaltername) sind
     Schalter, die von Anfang an deaktiviert sind. ``konrad`` ersetzt die Schalter des
     Kaffeevollautomaten durch die vollständige Nachbildung der Kaffeemaschine (siehe
-    ``Konrad``) samt der Dienste home_connect.*. Gibt den Konfigurationseintrag zurück.
+    ``Konrad``) samt der Dienste home_connect.*. Steht in ``stoerung`` ein „fehler“, scheitert das (Neu-)Laden
+    der Integration daran – wie bei Jens am 2.12. („Fehler beim Einrichten“). Gibt den Konfigurationseintrag zurück.
     """
     plattformen = ["switch", "binary_sensor"] + (["select", "number", "sensor", "button"] if konrad else [])
 
@@ -160,6 +163,8 @@ async def home_connect_einrichten(
         return konrad_entitaeten(konrad)[name] if konrad else []
 
     async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+        if stoerung and stoerung.get("fehler"):
+            raise stoerung["fehler"]
         if konrad:
             konrad_dienste(hass, konrad)
         await hass.config_entries.async_forward_entry_setups(entry, plattformen)
@@ -4251,8 +4256,9 @@ async def test_pruefen_erklaert_die_letzten_morgen(
         "  Kaffeemaschine: blieb aus, nicht verfügbar 05:30–07:10 (keine Verbindung zu Home Connect)",
         "  ⚠ Die Automation lief um 06:35, aber die Kaffeemaschine war in Home Assistant gerade „nicht verfügbar“ "
         "(keine Verbindung zu Home Connect) – Home Assistant hat den Einschaltbefehl deshalb verworfen, ohne einen "
-        "Fehler zu melden. Hilft: in Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect nachsehen "
-        "(steht dort eine Meldung zur Anmeldung?), und die Maschine im WLAN lassen (Standby, nicht am Netzschalter aus).",
+        "Fehler zu melden. Hilft: Home Connect neu laden (python3 installieren.py --home-connect-neu-laden – oder in "
+        "Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect; steht dort eine Meldung zur Anmeldung?) "
+        "und die Maschine im WLAN lassen (Standby, nicht am Netzschalter aus).",
         "So 29.11.:",
         kopf + "„armed_night“ seit Sa 28.11. 12:00, 06:30 → „disarmed“",
         "  Automation: lief um 06:30 → Kaffeemaschine eingeschaltet",
@@ -4320,8 +4326,9 @@ async def test_pruefen_automation_ausgeschaltet_und_home_connect_anmeldung(
     assert f"  Automation „{installieren.ALIAS}“: ⚠ AUSGESCHALTET – so läuft sie nicht, noch nie ausgelöst" in zeilen
     assert (
         "  ⚠ Home Connect: „Home Connect“ geladen; verlangt eine neue Anmeldung → In Home Assistant unter "
-        "Einstellungen → Geräte & Dienste → Home Connect nachsehen." in zeilen
+        "Einstellungen → Geräte & Dienste → Home Connect neu anmelden." in zeilen
     )
+    assert "    Im Protokoll von Home Assistant steht nichts zu Home Connect (seit dem letzten Neustart)." in zeilen
     anfang = zeilen.index("Der letzte Morgen (Zeitfenster 05:00–09:00 Uhr):")
     assert zeilen[anfang + 1 : anfang + 6] == [
         "So 29.11.:",
@@ -4497,3 +4504,157 @@ def test_morgen_fenster_und_helfer() -> None:
             installieren.anzahl_tage(falsch)
     assert installieren.zustandsname("unavailable") == "„nicht verfügbar“"
     assert installieren.zustandsname("Unscharf") == "„Unscharf“"
+
+
+# --- Home Connect: Fehler beim Einrichten, Protokoll, neu laden -----------------------
+
+
+PROTOKOLLDATEI = """\
+2026-12-02 10:19:30.001 WARNING (MainThread) [homeassistant.components.sensor] Entity sensor.x is taking over 10 seconds
+2026-12-02 10:19:33.123 ERROR (MainThread) [homeassistant.config_entries] Error setting up entry Home Connect for home_connect
+Traceback (most recent call last):
+  File "/usr/src/homeassistant/homeassistant/config_entries.py", line 777, in async_setup
+    result = await component.async_setup_entry(hass, self)
+  File "/usr/src/homeassistant/homeassistant/components/home_connect/__init__.py", line 88, in async_setup_entry
+    await coordinator.async_setup()
+  File "/usr/src/homeassistant/homeassistant/components/home_connect/coordinator.py", line 300, in async_setup
+    appliances = await self.client.get_home_appliances()
+aiohomeconnect.model.error.HomeConnectRequestError: Unable to reach Home Connect servers
+2026-12-02 10:20:00.000 INFO (MainThread) [homeassistant.setup] Setup of domain api took 0.01 seconds
+2026-12-02 12:00:00.000 ERROR (MainThread) [homeassistant.components.recorder] Something unrelated
+"""
+
+
+def test_protokolldatei_eintraege_und_zeilen() -> None:
+    """Die Protokolldatei: Meldungen mit Zeit, Stufe, Quelle, Text – der Traceback hängt an der Meldung davor;
+    gezeigt werden nur die Meldungen zu Home Connect, mit dem Ende des Tracebacks."""
+    eintraege = installieren.protokolldatei_eintraege(PROTOKOLLDATEI, BERLIN)
+    assert [(e["level"], e["name"]) for e in eintraege] == [
+        ("WARNING", "homeassistant.components.sensor"),
+        ("ERROR", "homeassistant.config_entries"),
+        ("ERROR", "homeassistant.components.recorder"),
+    ]
+    fehler = eintraege[1]
+    assert fehler["zeit"] == um("10:19:33", "2026-12-02")
+    assert fehler["message"] == "Error setting up entry Home Connect for home_connect"
+    assert fehler["exception"].startswith("Traceback (most recent call last):")
+    assert fehler["exception"].endswith("HomeConnectRequestError: Unable to reach Home Connect servers")
+
+    zeilen = installieren.protokoll_zeilen(eintraege, BERLIN, um("17:40:00", "2026-12-03"))
+    assert zeilen == [
+        "Mi 02.12. 10:19 ERROR [homeassistant.config_entries] Error setting up entry Home Connect for home_connect",
+        '    File "/usr/src/homeassistant/homeassistant/components/home_connect/__init__.py", line 88, in async_setup_entry',
+        "    await coordinator.async_setup()",
+        '    File "/usr/src/homeassistant/homeassistant/components/home_connect/coordinator.py", line 300, in async_setup',
+        "    appliances = await self.client.get_home_appliances()",
+        "    aiohomeconnect.model.error.HomeConnectRequestError: Unable to reach Home Connect servers",
+    ]
+    # Aus dem Systemprotokoll: Zeit als Zeitstempel, Text als Liste, mehrfach aufgetreten – am selben Tag nur die Uhrzeit.
+    system = [
+        {
+            "zeit": um("06:31:00", "2026-12-03"),
+            "level": "WARNING",
+            "name": "homeassistant.components.home_connect",
+            "message": "Verbindung verloren | wird neu aufgebaut",
+            "exception": "",
+            "anzahl": 3,
+        },
+        {"zeit": None, "level": "ERROR", "name": "homeassistant.components.zha", "message": "egal", "exception": "", "anzahl": 1},
+    ]
+    assert installieren.protokoll_zeilen(system, BERLIN, um("17:40:00", "2026-12-03")) == [
+        "06:31 WARNING [homeassistant.components.home_connect] Verbindung verloren | wird neu aufgebaut (3×)"
+    ]
+    assert installieren.protokoll_zeilen([], BERLIN) == []
+
+
+async def test_pruefen_zeigt_home_connect_fehler_und_laedt_neu(
+    home_assistant: HomeAssistant,
+    client: TestClient,
+    hass_access_token: str,
+    home_connect: HomeConnectEinrichten,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Scheitert Home Connect beim Einrichten (wie bei Jens am 2.12.), ist die Maschine „nicht verfügbar“ und
+    --pruefen zeigt den Fehler samt der Meldung aus dem Systemprotokoll; --home-connect-neu-laden lädt die
+    Integration neu und prüft danach."""
+    stoerung: dict[str, Any] = {}
+    eintrag = await home_connect({**KAFFEEVOLLAUTOMAT, **GESCHIRRSPUELER_GERAET}, stoerung=stoerung)
+    assert await async_setup_component(home_assistant, "system_log", {})
+    code, _, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token)
+    assert code == 0, fehler
+
+    stoerung["fehler"] = ValueError("Kaputt: die Home-Connect-Server antworten nicht")
+    await home_assistant.config_entries.async_reload(eintrag.entry_id)
+    await home_assistant.async_block_till_done()
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "unavailable"
+
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--pruefen", "--tage", "1"
+    )
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    assert any(z.startswith(f"  Kaffeemaschine {KAFFEEMASCHINE}: nicht verfügbar (seit ") for z in zeilen)
+    assert (
+        "  ⚠ Home Connect: „Home Connect“ Fehler beim Einrichten → Neu laden: python3 installieren.py "
+        "--home-connect-neu-laden (oder in Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect "
+        "nachsehen)." in zeilen
+    )
+    anfang = zeilen.index("    Aus dem Protokoll von Home Assistant:")
+    assert " ERROR [" in zeilen[anfang + 1]
+    assert zeilen[anfang + 1].endswith("] Error setting up entry Home Connect for home_connect")
+    assert "          ValueError: Kaputt: die Home-Connect-Server antworten nicht" in zeilen[anfang + 2 : anfang + 8]
+
+    # Neu laden – erst vergeblich, dann klappt es.
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--home-connect-neu-laden", "--tage", "1"
+    )
+    assert code == 0, fehler
+    assert "✓ Home Connect „Home Connect“ neu geladen." in ausgabe.splitlines()
+    assert "  ⚠ Home Connect: „Home Connect“ Fehler beim Einrichten → Neu laden:" in ausgabe
+
+    stoerung["fehler"] = None
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--home-connect-neu-laden", "--tage", "1"
+    )
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    assert "✓ Home Connect „Home Connect“ neu geladen." in zeilen
+    assert "  Home Connect: „Home Connect“ geladen" in zeilen
+    assert any(z.startswith(f"  Kaffeemaschine {KAFFEEMASCHINE}: aus (seit ") for z in zeilen)
+    assert len(gespeicherte_automationen(home_assistant)) == 1  # nichts an der Automation geändert
+
+
+async def test_pruefen_liest_die_protokolldatei(
+    home_assistant: HomeAssistant,
+    client: TestClient,
+    hass_access_token: str,
+    home_connect: HomeConnectEinrichten,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ohne Systemprotokoll (oder wenn die Meldung dort schon verdrängt ist) liest --pruefen die Protokolldatei."""
+    stoerung: dict[str, Any] = {}
+    eintrag = await home_connect({**KAFFEEVOLLAUTOMAT, **GESCHIRRSPUELER_GERAET}, stoerung=stoerung)
+    code, _, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token)
+    assert code == 0, fehler
+    # Wie in echt: Home Assistant kennt seine Protokolldatei und bietet sie unter /api/error_log an (die
+    # Testumgebung schreibt keine, deshalb hier von Hand).
+    protokolldatei = tmp_path / "home-assistant.log"
+    protokolldatei.write_text(PROTOKOLLDATEI)
+    home_assistant.data["logging"] = str(protokolldatei)
+    home_assistant.http.register_view(APIErrorLog)
+    stoerung["fehler"] = ValueError("Kaputt")
+    await home_assistant.config_entries.async_reload(eintrag.entry_id)
+    await home_assistant.async_block_till_done()
+
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--pruefen", "--tage", "1"
+    )
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    anfang = zeilen.index("    Aus dem Protokoll von Home Assistant:")
+    assert zeilen[anfang + 1 : anfang + 3] == [
+        "      Mi 02.12. 10:19 ERROR [homeassistant.config_entries] Error setting up entry Home Connect for home_connect",
+        '          File "/usr/src/homeassistant/homeassistant/components/home_connect/__init__.py", line 88, in async_setup_entry',
+    ]
+    assert "          aiohomeconnect.model.error.HomeConnectRequestError: Unable to reach Home Connect servers" in zeilen

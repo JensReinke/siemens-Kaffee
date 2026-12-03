@@ -95,8 +95,9 @@ genau einen Ersatz, übernimmt das Skript ihn von selbst. Nützliche Optionen
 | `--probelauf` | Löst die Automation nach dem Einrichten einmal aus – die Kaffeemaschine geht wirklich an und danach wieder aus (`--anlassen` lässt sie an). Mit `--licht` zeigt der Probelauf auch, ob das Licht mitgeht. |
 | `--nur-anzeigen` | Zeigt nur, was eingerichtet würde, ändert nichts. |
 | `--diagnose` | Zeigt nur, was Home Assistant über Home Connect und Hausgeräte weiß (Integrationen mit Zustand, Geräte, alle Entitäten), zur Fehlersuche. |
-| `--pruefen` | Erklärt in Klartext, was die Automationen getan haben: Stand jetzt (Automation, Alarmanlage, Kaffeemaschine, Home Connect), die letzten drei Morgen aus dem Verlauf von Home Assistant – wann die Alarmanlage unscharf wurde, ob die Automation lief, ob die Maschine anging, mit Urteil und Tipp –, das Licht mit Helligkeitssensor und die letzten Läufe aus der Ablaufverfolgung. Ändert nichts. |
+| `--pruefen` | Erklärt in Klartext, was die Automationen getan haben: Stand jetzt (Automation, Alarmanlage, Kaffeemaschine, Home Connect), die letzten drei Morgen aus dem Verlauf von Home Assistant – wann die Alarmanlage unscharf wurde, ob die Automation lief, ob die Maschine anging, mit Urteil und Tipp –, das Licht mit Helligkeitssensor und die letzten Läufe aus der Ablaufverfolgung. Stimmt mit Home Connect etwas nicht, stehen auch die letzten Meldungen dazu aus dem Protokoll von Home Assistant da. Ändert nichts. |
 | `--tage 7` | Für `--pruefen`: so viele Morgen zurückschauen (Standard 3, höchstens 10). |
+| `--home-connect-neu-laden` | Lädt die Home-Connect-Integration in Home Assistant neu (wie dort ⋮ → Neu laden) und prüft danach wie `--pruefen`. Hilft, wenn Home Connect „Fehler beim Einrichten“ meldet und die Kaffeemaschine „nicht verfügbar“ ist. |
 | `--von 6:00 --bis 10:00` | Anderes Zeitfenster. |
 | `--alarmanlage …`, `--kaffeemaschine …` | Entitäts-IDs vorgeben statt suchen zu lassen; `--alarmanlage` auch mehrfach, eine deaktivierte Entität wird dabei aktiviert. |
 | `--unscharf Unscharf` | Zustand, der „unscharf“ bedeutet, wenn die Alarmanlage keine Alarmzentrale ist. |

@@ -110,6 +110,7 @@ STANDARD_URL = "http://homeassistant.local:8123"
 STANDARD_VON = "05:00"
 STANDARD_BIS = "09:00"
 ZEITLIMIT = 30  # Sekunden pro Anfrage
+NEULADEN_ZEITLIMIT = 120  # Sekunden für das Neuladen einer Integration (Home Connect fragt dabei die Geräte ab)
 AUSSCHALT_SEKUNDEN = 30  # so lange wartet der Probelauf, bis die Maschine wieder aus ist
 VERALTET_MINUTEN = 60  # ab diesem Alter gilt ein Helligkeitswert bei --pruefen als alt
 LAEUFE = 5  # so viele Läufe je Automation zeigt --pruefen (mehr merkt sich Home Assistant nicht)
@@ -157,6 +158,12 @@ KAFFEEMASCHINE = re.compile(
 
 # Integrationen, über die Hausgeräte von Siemens/Bosch in Home Assistant kommen.
 HOME_CONNECT_DOMAINS = ("home_connect", "home_connect_alt")
+HOME_CONNECT_WOERTER = ("home_connect", "home connect", "homeconnect")  # woran man Protokollzeilen zu Home Connect erkennt
+PROTOKOLL_EINTRAEGE = 2  # so viele Meldungen aus dem Protokoll zeigen …
+PROTOKOLL_ZEILEN = 5  # … mit so vielen Zeilen Fehlertext (Ende des Tracebacks) je Meldung
+PROTOKOLL_STUFEN = ("WARNING", "ERROR", "CRITICAL")
+# Eine Zeile der Protokolldatei: „2026-12-02 10:19:33.123 ERROR (MainThread) [homeassistant.config_entries] Meldung“
+PROTOKOLL_MUSTER = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? (\w+) \((.*?)\) \[(\S+)\] (.*)$")
 # Ab so vielen Entitäten ist ein Gerät eine Zentrale (CCU, Bridge, Hub), keine Kaffeemaschine.
 GROSSES_GERAET = 40
 # Mehr Schalter ohne „Einschalter“ im Namen bietet das Skript nicht blind an …
@@ -363,6 +370,7 @@ class HomeAssistant:
         json_daten: Any = None,
         formular: Optional[dict[str, str]] = None,
         mit_token: bool = True,
+        zeitlimit: Optional[float] = None,
     ) -> tuple[int, str]:
         """Schickt eine Anfrage und gibt (Statuscode, Antworttext) zurück."""
         kopfzeilen = {"Accept": "application/json, text/plain"}
@@ -379,7 +387,7 @@ class HomeAssistant:
             self.url + pfad, data=daten, headers=kopfzeilen, method=methode
         )
         try:
-            with urllib.request.urlopen(anfrage, timeout=ZEITLIMIT) as antwort:
+            with urllib.request.urlopen(anfrage, timeout=zeitlimit or ZEITLIMIT) as antwort:
                 return antwort.status, antwort.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as fehler:
             return fehler.code, fehler.read().decode("utf-8", "replace")
@@ -1901,8 +1909,9 @@ def morgen_erklaeren(
 
     # Urteil
     hc = (
-        "Hilft: in Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect nachsehen (steht dort "
-        "eine Meldung zur Anmeldung?), und die Maschine im WLAN lassen (Standby, nicht am Netzschalter aus)."
+        "Hilft: Home Connect neu laden (python3 installieren.py --home-connect-neu-laden – oder in Home Assistant "
+        "unter Einstellungen → Geräte & Dienste → Home Connect; steht dort eine Meldung zur Anmeldung?) und die "
+        "Maschine im WLAN lassen (Standby, nicht am Netzschalter aus)."
     )
     if durch_automation:
         urteil = f"✓ Alles gut: Die Kaffeemaschine ging um {uhr(durch_automation[0])} durch die Automation an."
@@ -2102,20 +2111,157 @@ def morgen_bericht(
     return zeilen
 
 
-def home_connect_status(ha: HomeAssistant) -> str:
-    """Ein Satz zum Zustand der Home-Connect-Integration: geladen, Fehler, Anmeldung nötig, Reparaturhinweis."""
+def _betrifft_home_connect(eintrag: dict[str, Any]) -> bool:
+    """Handelt eine Protokollmeldung von Home Connect (Quelle, Text oder Traceback)?"""
+    text = " ".join(str(eintrag.get(k) or "") for k in ("name", "message", "exception")).lower()
+    return any(wort in text for wort in HOME_CONNECT_WOERTER)
+
+
+def protokoll_eintraege(ws: WebSocket) -> list[dict[str, Any]]:
+    """Fehler und Warnungen aus dem Systemprotokoll von Home Assistant (system_log/list), je Meldung
+    zeit, level, name (Quelle), message, exception (Traceback) und anzahl."""
+    eintraege: list[dict[str, Any]] = []
+    for e in ws.befehl(type="system_log/list") or []:
+        if not isinstance(e, dict):
+            continue
+        nachricht = e.get("message")
+        if isinstance(nachricht, list):
+            nachricht = " | ".join(str(n) for n in nachricht)
+        stempel = e.get("timestamp")
+        zeit = (
+            datetime.datetime.fromtimestamp(float(stempel), datetime.timezone.utc)
+            if isinstance(stempel, (int, float))
+            else None
+        )
+        eintraege.append(
+            {
+                "zeit": zeit,
+                "level": str(e.get("level") or ""),
+                "name": str(e.get("name") or ""),
+                "message": str(nachricht or ""),
+                "exception": str(e.get("exception") or ""),
+                "anzahl": int(e.get("count") or 1),
+            }
+        )
+    return eintraege
+
+
+def protokolldatei_eintraege(text: str, zone: datetime.tzinfo) -> list[dict[str, Any]]:
+    """Fehler und Warnungen aus der Protokolldatei von Home Assistant (/api/error_log), im selben Aufbau wie
+    protokoll_eintraege. Zeilen ohne Zeitstempel gehören zur Meldung davor (der Traceback)."""
+    eintraege: list[dict[str, Any]] = []
+    for zeile in text.splitlines():
+        treffer = PROTOKOLL_MUSTER.match(zeile)
+        if treffer:
+            zeit_text, level, _thread, name, nachricht = treffer.groups()
+            try:
+                zeit: Optional[datetime.datetime] = datetime.datetime.strptime(
+                    zeit_text, "%Y-%m-%d %H:%M:%S"
+                ).replace(tzinfo=zone)
+            except ValueError:
+                zeit = None
+            eintraege.append(
+                {"zeit": zeit, "level": level, "name": name, "message": nachricht, "exception": "", "anzahl": 1}
+            )
+        elif eintraege and zeile.strip():
+            eintraege[-1]["exception"] += ("\n" if eintraege[-1]["exception"] else "") + zeile
+    return [e for e in eintraege if e["level"] in PROTOKOLL_STUFEN]
+
+
+def protokoll_zeilen(
+    eintraege: list[dict[str, Any]], zone: datetime.tzinfo, jetzt: Optional[datetime.datetime] = None
+) -> list[str]:
+    """Die letzten Meldungen zu Home Connect, lesbar: Zeit, Stufe, Quelle und Text – darunter das Ende des
+    Fehlertexts, denn die letzte Zeile eines Tracebacks sagt, was schiefging."""
+    nie = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    passende = sorted((e for e in eintraege if _betrifft_home_connect(e)), key=lambda e: e["zeit"] or nie)
+    heute = (jetzt or datetime.datetime.now(datetime.timezone.utc)).astimezone(zone).date()
+    zeilen: list[str] = []
+    for e in passende[-PROTOKOLL_EINTRAEGE:]:
+        wann = _uhr(e["zeit"], zone, heute) if e["zeit"] else "unbekannte Zeit"
+        kopf = f"{wann} {e['level']} [{e['name']}] {e['message']}"
+        if e.get("anzahl", 1) > 1:
+            kopf += f" ({e['anzahl']}×)"
+        zeilen.append(kopf)
+        fehlertext = [z.strip() for z in e["exception"].splitlines() if z.strip()]
+        zeilen += ["    " + z for z in fehlertext[-PROTOKOLL_ZEILEN:]]
+    return zeilen
+
+
+def home_connect_protokoll(ha: HomeAssistant, zone: datetime.tzinfo, eintraege: list[dict[str, Any]]) -> list[str]:
+    """Was das Protokoll von Home Assistant zu Home Connect sagt: erst das Systemprotokoll (``eintraege``), sonst
+    die Protokolldatei. Ohne Treffer ein Satz dazu."""
+    zeilen = protokoll_zeilen(eintraege, zone)
+    if not zeilen:
+        try:
+            status, text = ha.anfrage("GET", "/api/error_log")
+        except Abbruch as fehler:
+            return [f"Protokoll von Home Assistant nicht abrufbar ({fehler})"]
+        if status == 200:
+            zeilen = protokoll_zeilen(protokolldatei_eintraege(text, zone), zone)
+    if not zeilen:
+        return ["Im Protokoll von Home Assistant steht nichts zu Home Connect (seit dem letzten Neustart)."]
+    return ["Aus dem Protokoll von Home Assistant:"] + ["  " + z for z in zeilen]
+
+
+def home_connect_neu_laden(ha: HomeAssistant) -> list[str]:
+    """Lädt die Home-Connect-Integration neu – wie in Home Assistant unter Einstellungen → Geräte & Dienste →
+    Home Connect → ⋮ → Neu laden – und sagt je Eintrag, ob das geklappt hat."""
+    ws = WebSocket(ha.url, ha.token)
+    try:
+        eintraege = [
+            e for e in ws.befehl(type="config_entries/get") or [] if e.get("domain") in HOME_CONNECT_DOMAINS
+        ]
+    finally:
+        ws.schliessen()
+    if not eintraege:
+        return ["⚠ Home Connect: nicht eingerichtet – Anleitung: " + HOME_CONNECT_ANLEITUNG]
+    zeilen = []
+    for eintrag in eintraege:
+        titel = eintrag.get("title")
+        if eintrag.get("disabled_by"):
+            zeilen.append(f"⚠ Home Connect „{titel}“ ist deaktiviert – erst in Home Assistant aktivieren, dann neu laden.")
+            continue
+        status, text = ha.anfrage(
+            "POST", f"/api/config/config_entries/entry/{eintrag.get('entry_id')}/reload", zeitlimit=NEULADEN_ZEITLIMIT
+        )
+        if status == 200:
+            try:
+                antwort = json.loads(text) if text.strip() else {}
+            except ValueError:
+                antwort = {}
+            zeilen.append(
+                f"✓ Home Connect „{titel}“ neu geladen"
+                + (" – Home Assistant muss dafür neu gestartet werden." if antwort.get("require_restart") else ".")
+            )
+        elif status == 403:
+            zeilen.append(f"⚠ Home Connect „{titel}“ lässt sich gerade nicht neu laden ({text.strip()[:200]}).")
+        else:
+            zeilen.append(f"⚠ Home Connect „{titel}“ neu laden fehlgeschlagen ({status}): {text.strip()[:200]}")
+    return zeilen
+
+
+def home_connect_status(ha: HomeAssistant, zone: Optional[datetime.tzinfo] = None) -> list[str]:
+    """Zum Zustand der Home-Connect-Integration: eine Zeile (geladen, Fehler, Anmeldung nötig, Reparaturhinweis)
+    – und wenn etwas nicht stimmt, darunter die letzten Meldungen dazu aus dem Protokoll von Home Assistant."""
+    zone = zone or datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc
     hinweise: list[str] = []
+    protokoll: list[dict[str, Any]] = []
     try:
         ws = WebSocket(ha.url, ha.token)
     except Abbruch as fehler:
-        return f"Home Connect: Zustand nicht abrufbar ({fehler})"
+        return [f"Home Connect: Zustand nicht abrufbar ({fehler})"]
     try:
         try:
             eintraege = [
                 e for e in ws.befehl(type="config_entries/get") or [] if e.get("domain") in HOME_CONNECT_DOMAINS
             ]
         except Abbruch as fehler:
-            return f"Home Connect: Zustand nicht abrufbar ({fehler})"
+            return [f"Home Connect: Zustand nicht abrufbar ({fehler})"]
+        try:
+            protokoll = protokoll_eintraege(ws)
+        except Abbruch:
+            pass
         try:
             for ablauf in ws.befehl(type="config_entries/flow/progress") or []:
                 if isinstance(ablauf, dict) and ablauf.get("handler") in HOME_CONNECT_DOMAINS:
@@ -2134,7 +2280,7 @@ def home_connect_status(ha: HomeAssistant) -> str:
     finally:
         ws.schliessen()
     if not eintraege:
-        return "⚠ Home Connect: nicht eingerichtet – Anleitung: " + HOME_CONNECT_ANLEITUNG
+        return ["⚠ Home Connect: nicht eingerichtet – Anleitung: " + HOME_CONNECT_ANLEITUNG]
     teile = []
     for eintrag in eintraege:
         zustand = str(eintrag.get("state"))
@@ -2144,11 +2290,19 @@ def home_connect_status(ha: HomeAssistant) -> str:
         if eintrag.get("reason"):
             text += f" – {eintrag['reason']}"
         teile.append(text)
-    gut = all(e.get("state") == "loaded" and not e.get("disabled_by") for e in eintraege) and not hinweise
+    geladen = all(e.get("state") == "loaded" and not e.get("disabled_by") for e in eintraege)
+    gut = geladen and not hinweise
     zeile = ("" if gut else "⚠ ") + "Home Connect: " + "; ".join(teile + hinweise)
-    if not gut:
-        zeile += " → In Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect nachsehen."
-    return zeile
+    if any(h.startswith("verlangt eine neue Anmeldung") for h in hinweise):
+        zeile += " → In Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect neu anmelden."
+    elif not gut:
+        zeile += (
+            " → Neu laden: python3 installieren.py --home-connect-neu-laden (oder in Home Assistant unter "
+            "Einstellungen → Geräte & Dienste → Home Connect nachsehen)."
+        )
+    if gut:
+        return [zeile]
+    return [zeile] + ["  " + z for z in home_connect_protokoll(ha, zone, protokoll)]
 
 
 def pruefung(
@@ -2194,7 +2348,7 @@ def pruefung(
         else:
             zeilen.append(f"  Alarmanlage {anlage} („{name_von(zustand)}“): {zustandsname(zustand.get('state'))}{seit(zustand)}")
     zeilen.append(f"  Kaffeemaschine {kaffeemaschine}: {an_aus(maschine)}{seit(maschine)}")
-    zeilen.append("  " + home_connect_status(ha))
+    zeilen += ["  " + z for z in home_connect_status(ha, zone)]
 
     try:
         morgen = morgen_bericht(ha, haupt, zustaende, zone, tage, jetzt)
@@ -4716,6 +4870,15 @@ def argumente(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help=f"Für --pruefen: so viele Morgen zurückschauen (Standard {MORGEN}, höchstens {MAX_MORGEN})",
     )
     parser.add_argument(
+        "--home-connect-neu-laden",
+        action="store_true",
+        help=(
+            "Die Home-Connect-Integration in Home Assistant neu laden (wie dort ⋮ → Neu laden) und danach prüfen "
+            "wie --pruefen – hilft, wenn Home Connect „Fehler beim Einrichten“ meldet und die Kaffeemaschine "
+            "„nicht verfügbar“ ist"
+        ),
+    )
+    parser.add_argument(
         "--probelauf",
         action="store_true",
         help=(
@@ -4901,6 +5064,13 @@ def _einrichten(ha: HomeAssistant, args: argparse.Namespace, interaktiv: bool) -
     zustaende = {z["entity_id"]: z for z in ha.get_json("/api/states")}
     if args.diagnose:
         print(diagnose_ausfuehrlich(ha.register(), zustaende))
+        return 0
+    if args.home_connect_neu_laden:
+        for zeile in home_connect_neu_laden(ha):
+            print(zeile)
+        # Frisch abfragen: nach dem Neuladen ist die Kaffeemaschine vielleicht wieder da.
+        zustaende = {z["entity_id"]: z for z in ha.get_json("/api/states")}
+        print(pruefung(ha, zustaende, zeitzone(info.get("time_zone")), args.tage))
         return 0
     if args.pruefen:
         print(pruefung(ha, zustaende, zeitzone(info.get("time_zone")), args.tage))
