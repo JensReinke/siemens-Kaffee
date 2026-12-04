@@ -1411,8 +1411,9 @@ def menue(
 ) -> list[int]:
     """Lässt den Benutzer Einträge wählen und gibt deren Indizes zurück.
 
-    Mit ``mehrere`` dürfen es mehrere Nummern sein, durch Komma getrennt; mit
-    ``optional`` darf die Antwort leer bleiben (dann kommt eine leere Liste).
+    Mit ``mehrere`` dürfen es mehrere Nummern sein, durch Komma (oder Leerzeichen)
+    getrennt; mit ``optional`` darf die Antwort leer bleiben (dann kommt eine leere
+    Liste). Eine Antwort, die nicht passt, wird mit einem Hinweis noch einmal erfragt.
     """
     print(f"\n{frage}")
     for nr, eintrag in enumerate(eintraege, 1):
@@ -1426,13 +1427,19 @@ def menue(
         eingabe = input(aufforderung).strip()
         if optional and not eingabe:
             return []
-        nummern = [teil.strip() for teil in eingabe.replace(";", ",").split(",")]
+        nummern = [teil for teil in re.split(r"[,;\s]+", eingabe) if teil]
         if (
             nummern
             and all(nummer.isdigit() and 1 <= int(nummer) <= len(eintraege) for nummer in nummern)
             and (mehrere or len(nummern) == 1)
         ):
             return sorted({int(nummer) - 1 for nummer in nummern})
+        if mehrere:
+            print(f"  Bitte eine oder mehrere Nummern von 1 bis {len(eintraege)} eingeben, z. B. 1 oder 1,2.")
+        elif len(nummern) > 1:
+            print(f"  Bitte nur eine Nummer von 1 bis {len(eintraege)} eingeben.")
+        else:
+            print(f"  Bitte eine Nummer von 1 bis {len(eintraege)} eingeben.")
 
 
 def auswaehlen(

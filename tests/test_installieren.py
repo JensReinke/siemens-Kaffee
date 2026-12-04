@@ -1367,6 +1367,22 @@ async def test_ueberspringen_der_aktivierung(
     assert f"✓ Alarmanlage: {SYSTEMVARIABLE} („OpenCCU Alarmanlage“), unscharf = „Unscharf“" in ausgabe
 
 
+def test_menue_hilft_bei_unverstandener_eingabe(capsys: pytest.CaptureFixture[str]) -> None:
+    """Versteht das Menü eine Antwort nicht (leer, Text, zu groß), sagt es, was es erwartet."""
+    with patch("builtins.input", side_effect=["", "iPhone", "7", "5 6"]):
+        assert installieren.menue("Welche?", [f"Gerät {n}" for n in range(1, 7)], mehrere=True) == [4, 5]
+    ausgabe = capsys.readouterr().out
+    assert ausgabe.count("Bitte eine oder mehrere Nummern von 1 bis 6 eingeben, z. B. 1 oder 1,2.") == 3
+    with patch("builtins.input", side_effect=["1, 2", "x", "2"]):
+        assert installieren.menue("Welche?", ["a", "b", "c"]) == [1]
+    ausgabe = capsys.readouterr().out
+    assert "Bitte nur eine Nummer von 1 bis 3 eingeben." in ausgabe
+    assert "Bitte eine Nummer von 1 bis 3 eingeben." in ausgabe
+    with patch("builtins.input", side_effect=[""]):
+        assert installieren.menue("Welche?", ["a", "b"], optional=True) == []
+    assert "Bitte" not in capsys.readouterr().out
+
+
 # --- Licht an der Maschine (--licht) -----------------------------------------
 
 HOMEMATIC = "homematicip_local"
