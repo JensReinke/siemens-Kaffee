@@ -95,7 +95,7 @@ genau einen Ersatz, übernimmt das Skript ihn von selbst. Nützliche Optionen
 | `--probelauf` | Löst die Automation nach dem Einrichten einmal aus – die Kaffeemaschine geht wirklich an und danach wieder aus (`--anlassen` lässt sie an). Mit `--licht` zeigt der Probelauf auch, ob das Licht mitgeht. |
 | `--nur-anzeigen` | Zeigt nur, was eingerichtet würde, ändert nichts. |
 | `--diagnose` | Zeigt nur, was Home Assistant über Home Connect und Hausgeräte weiß (Integrationen mit Zustand, Geräte, alle Entitäten), zur Fehlersuche. |
-| `--pruefen` | Erklärt in Klartext, was die Automationen getan haben: Stand jetzt (Automation, Alarmanlage, Kaffeemaschine, Home Connect), die letzten drei Morgen aus dem Verlauf von Home Assistant – wann die Alarmanlage unscharf wurde, ob die Automation lief, ob die Maschine anging, mit Urteil und Tipp –, das Licht mit Helligkeitssensor und die letzten Läufe aus der Ablaufverfolgung. Stimmt mit Home Connect etwas nicht oder ist die Maschine „nicht verfügbar“, stehen auch die letzten Meldungen dazu aus dem Protokoll von Home Assistant da. Ändert nichts. |
+| `--pruefen` | Erklärt in Klartext, was die Automationen getan haben: Stand jetzt (Automation, Alarmanlage, Kaffeemaschine, Home Connect, Wächter), die letzten drei Morgen aus dem Verlauf von Home Assistant – wann die Alarmanlage unscharf wurde, ob die Automation lief, ob die Maschine anging, mit Urteil und Tipp –, das Licht mit Helligkeitssensor und die letzten Läufe aus der Ablaufverfolgung. Stimmt mit Home Connect etwas nicht oder ist die Maschine „nicht verfügbar“, stehen auch die letzten Meldungen dazu aus dem Protokoll von Home Assistant da. Ändert nichts. |
 | `--tage 7` | Für `--pruefen`: so viele Morgen zurückschauen (Standard 3, höchstens 10). |
 | `--protokoll` | Zeigt nur die Meldungen zu Home Connect aus dem Protokoll von Home Assistant (Fehler und Warnungen seit dem letzten Neustart, mit Fehlertext), zur Fehlersuche. Ändert nichts. |
 | `--home-connect-neu-laden` | Lädt die Home-Connect-Integration in Home Assistant neu (wie dort ⋮ → Neu laden) und prüft danach wie `--pruefen`. Hilft, wenn Home Connect „Fehler beim Einrichten“ meldet und die Kaffeemaschine „nicht verfügbar“ ist. |
@@ -105,6 +105,8 @@ genau einen Ersatz, übernimmt das Skript ihn von selbst. Nützliche Optionen
 | `--licht switch.led_kaffee` | Ein Licht oder eine Steckdose an der Maschine (`light.…` oder `switch.…`) geht in einer zweiten Automation mit der Kaffeemaschine an und aus – egal ob die Automation, Home Assistant oder jemand am Gerät sie einschaltet. Ohne Wert sucht das Skript das Licht selbst: Geräte mit „Kaffee“ im Namen, neu angelegte zuerst – so übernimmt `python3 installieren.py --licht` eine ersetzte Steckdose. Eine deaktivierte Entität wird dabei aktiviert. |
 | `--dunkel` | Das Licht geht nur an, wenn es dunkel ist. Ohne Wert sucht das Skript einen Helligkeitssensor (Geräteklasse „illuminance“ oder Einheit lx), bevorzugt einen aus der Küche, etwa den des Bewegungsmelders; deaktivierte Helligkeitssensoren bietet es zum Aktivieren an. Sonst `--dunkel sensor.…`. `--dunkel aus` entfernt die Bedingung wieder. |
 | `--dunkel-unter 20` | Bis zu welcher Helligkeit es „dunkel“ ist (Standard 20 lx). Darüber bleibt das Licht aus bzw. geht aus, sobald es hell wird. |
+| `--waechter` | Eine dritte Automation als [Wächter](#der-wächter-wenn-home-connect-die-maschine-verliert): Ist die Kaffeemaschine 30 Minuten „nicht verfügbar“, lädt sie Home Connect neu (wie `--home-connect-neu-laden`) und meldet in Home Assistant und aufs Handy, ob die Maschine wieder da ist. Morgens eine halbe Stunde vor dem Zeitfenster und abends um 20:00 Uhr prüft sie zusätzlich. `--waechter aus` entfernt den Wächter wieder. |
+| `--benachrichtigen notify.mobile_app_iphone` | Für `--waechter`: welche Geräte die Meldung aufs Handy bekommen (mehrfach möglich). Ohne Angabe nimmt das Skript die Geräte mit der Home-Assistant-App – sind es mehrere, fragt es im Terminal. `keine`: Meldungen nur in Home Assistant. |
 | `--getraenke --personen Jens,Nicole` | Richtet statt der Automation das [Dashboard für die Kaffeemaschine](#dashboard-für-die-kaffeemaschine) ein: Getränke wählen und anpassen, Lieblingsgetränke je Person, Bedienung, Wartung, Zähler. `--plaetze 5` gibt jeder Person fünf statt drei Plätze. |
 | `--auch-in haus,wand-wohnzimmer` | Legt die Kaffeemaschine zusätzlich als Reiter in andere Dashboards (der Pfad aus der Adresszeile, `lovelace` ist die Übersicht), z. B. für Wandtablets oder das iPad. Ohne Wert zur Auswahl. Die Wahl merkt sich das Skript, `--auch-in aus` entfernt die Reiter wieder. |
 | `--dashboard-zeigen haus-uebersicht` | Gibt nur den Aufbau eines Dashboards aus (Ansichten und alle Karten mit Typ), zur Fehlersuche, wenn die Kaffeemaschine nicht in der Navigationsleiste erscheint. |
@@ -115,7 +117,8 @@ Das Skript legt die Automation ohne Blueprint an (wie in
 mit `--licht` zusätzlich
 [`beispiele/licht_folgt_kaffeemaschine.yaml`](beispiele/licht_folgt_kaffeemaschine.yaml),
 mit `--dunkel`
-[`beispiele/licht_folgt_kaffeemaschine_wenn_dunkel.yaml`](beispiele/licht_folgt_kaffeemaschine_wenn_dunkel.yaml)).
+[`beispiele/licht_folgt_kaffeemaschine_wenn_dunkel.yaml`](beispiele/licht_folgt_kaffeemaschine_wenn_dunkel.yaml),
+mit `--waechter` [`beispiele/waechter_home_connect.yaml`](beispiele/waechter_home_connect.yaml)).
 Sie lässt sich danach ganz normal unter **Einstellungen → Automationen &
 Szenen** bearbeiten.
 
@@ -135,6 +138,31 @@ Helligkeit des Melders in Home Assistant deaktiviert (so legt Homematic(IP)
 Local sie oft an), bietet das Skript sie zum Aktivieren an. Ältere
 Homematic-Melder melden ihre Helligkeit ohne Lux-Einheit auf einer Skala
 von 0 bis 255; dann gilt `--dunkel-unter` in dieser Skala.
+
+### Der Wächter: wenn Home Connect die Maschine verliert
+
+Geht die Maschine morgens nicht an, obwohl die Automation lief, liegt es meist
+an der Verbindung: Die Home-Connect-Integration ist in Home Assistant mit
+„Fehler beim Einrichten“ stehen geblieben oder die Maschine meldet sich nicht,
+und der Einschalter ist „nicht verfügbar“ – Home Assistant lässt den
+Einschaltbefehl dann stillschweigend fallen. Oft hilft schon, Home Connect neu
+zu laden. Genau das übernimmt der Wächter (`python3 installieren.py --waechter`):
+
+- Ist die Kaffeemaschine 30 Minuten „nicht verfügbar“, lädt er Home Connect
+  neu, wartet bis zu drei Minuten und meldet das Ergebnis – in Home Assistant
+  (Benachrichtigungen, die Glocke) und aufs Handy mit der Home-Assistant-App.
+  Kommt die Maschine nicht wieder, steht in der Meldung, was zu tun ist (die
+  Maschine kurz vom Strom trennen, in Home Assistant nach Home Connect sehen).
+- Morgens eine halbe Stunde vor dem Zeitfenster und abends um 20:00 Uhr prüft
+  er zusätzlich. Das fängt den Fall ab, dass Home Connect schon beim Start von
+  Home Assistant stehen bleibt – dann ändert sich kein Zustand, und der erste
+  Auslöser bliebe stumm.
+- Kommt die Maschine nach längerer Pause von selbst wieder, meldet er auch das.
+- Nachts (22 bis 7 Uhr) bleibt die Meldung in Home Assistant; aufs Handy kommt
+  nichts.
+
+Was der Wächter getan hat, zeigt `python3 installieren.py --pruefen` unter
+„Letzte Läufe“.
 
 ## Dashboard für die Kaffeemaschine
 
@@ -326,6 +354,12 @@ verbunden“).
   einschalten lässt. Meldet Home Assistant einen Fehler zur Fernsteuerung,
   erlaube in den Home-Connect-Einstellungen der Maschine die Fernsteuerung
   bzw. den Fernstart.
+- Ist der Einschalter in Home Assistant „nicht verfügbar“, erreicht Home Connect
+  die Maschine gerade nicht – die Automation läuft dann zwar, aber die Maschine
+  bleibt aus. `python3 installieren.py --pruefen` zeigt, woran es liegt,
+  `--home-connect-neu-laden` lädt die Integration neu, und der
+  [Wächter](#der-wächter-wenn-home-connect-die-maschine-verliert) (`--waechter`)
+  tut das künftig von selbst.
 
 ## Inhalt
 
@@ -335,6 +369,7 @@ verbunden“).
 | [`beispiele/automation_ohne_blueprint.yaml`](beispiele/automation_ohne_blueprint.yaml) | Dieselbe Automation ohne Blueprint |
 | [`beispiele/licht_folgt_kaffeemaschine.yaml`](beispiele/licht_folgt_kaffeemaschine.yaml) | Zweite Automation (optional): Licht an der Maschine folgt der Kaffeemaschine |
 | [`beispiele/licht_folgt_kaffeemaschine_wenn_dunkel.yaml`](beispiele/licht_folgt_kaffeemaschine_wenn_dunkel.yaml) | Dieselbe zweite Automation, aber nur bei Dunkelheit (Helligkeitssensor) |
+| [`beispiele/waechter_home_connect.yaml`](beispiele/waechter_home_connect.yaml) | Dritte Automation (optional): der Wächter lädt Home Connect neu, wenn die Maschine länger „nicht verfügbar“ ist, und meldet sich |
 | [`beispiele/kaffee_dashboard.yaml`](beispiele/kaffee_dashboard.yaml) | Das Dashboard für die Kaffeemaschine (`--getraenke`) |
 | [`beispiele/bilder/`](beispiele/bilder/) | Die animierte Zeichnung der Maschine je Betriebszustand (SVG) |
 | [`beispiele/kaffee_skripte.yaml`](beispiele/kaffee_skripte.yaml) | Die drei Skripte zum Dashboard: zubereiten, Lieblingsgetränk speichern und zubereiten |

@@ -6,6 +6,7 @@ dagegen laufen – mit Token und mit Benutzername/Passwort.
 """
 
 import argparse
+import asyncio
 import base64
 import copy
 import json
@@ -29,26 +30,30 @@ from freezegun.api import FrozenDateTimeFactory
 from homeassistant.auth import auth_provider_from_config
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.button import ButtonEntity
+from homeassistant.components import notify, persistent_notification
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.recorder import Recorder
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry, ConfigFlow
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers import template
 from homeassistant.setup import async_setup_component
 from homeassistant.util import slugify
+from homeassistant.util.async_ import get_scheduled_timer_handles
 from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     MockModule,
     MockPlatform,
     MockUser,
+    async_fire_time_changed,
     mock_config_flow,
     mock_integration,
     mock_platform,
@@ -153,7 +158,8 @@ async def home_connect_einrichten(
     Schalter, die von Anfang an deaktiviert sind. ``konrad`` ersetzt die Schalter des
     Kaffeevollautomaten durch die vollständige Nachbildung der Kaffeemaschine (siehe
     ``Konrad``) samt der Dienste home_connect.*. Steht in ``stoerung`` ein „fehler“, scheitert das (Neu-)Laden
-    der Integration daran – wie bei Jens am 2.12. („Fehler beim Einrichten“). Gibt den Konfigurationseintrag zurück.
+    der Integration daran – wie bei Jens am 2.12. („Fehler beim Einrichten“); in „versuche“ zählt es die Ladeversuche
+    mit. Gibt den Konfigurationseintrag zurück.
     """
     plattformen = ["switch", "binary_sensor"] + (["select", "number", "sensor", "button"] if konrad else [])
 
@@ -162,8 +168,10 @@ async def home_connect_einrichten(
         return konrad_entitaeten(konrad)[name] if konrad else []
 
     async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-        if stoerung and stoerung.get("fehler"):
-            raise stoerung["fehler"]
+        if stoerung is not None:
+            stoerung["versuche"] = stoerung.get("versuche", 0) + 1
+            if stoerung.get("fehler"):
+                raise stoerung["fehler"]
         if konrad:
             konrad_dienste(hass, konrad)
         await hass.config_entries.async_forward_entry_setups(entry, plattformen)
@@ -4710,3 +4718,392 @@ async def test_pruefen_liest_die_protokolldatei(
         "      appliances = await self.client.get_home_appliances()",
         "      aiohomeconnect.model.error.HomeConnectRequestError: Unable to reach Home Connect servers",
     ]
+
+
+# --- Der Wächter (--waechter): Home Connect neu laden, wenn die Maschine länger weg ist ------------------
+
+WAECHTER_HOME_CONNECT = REPO / "beispiele" / "waechter_home_connect.yaml"
+HANDY = "mobile_app_iphone_jens"
+IPAD = "mobile_app_ipad"
+NICHT_VERBUNDEN = (
+    "Die Kaffeemaschine ist seit {seit} Uhr nicht mit Home Connect verbunden – auch nach dem Neuladen von Home "
+    "Connect nicht. Hilft meist: die Maschine 30 Sekunden vom Strom trennen und im Standby im WLAN lassen. Sonst in "
+    "Home Assistant unter Einstellungen → Geräte & Dienste → Home Connect nachsehen (steht dort eine Meldung zur "
+    "Anmeldung?)."
+)
+NEU_GELADEN = (
+    "Die Kaffeemaschine war seit {seit} Uhr nicht mit Home Connect verbunden. Der Wächter hat Home Connect neu "
+    "geladen – jetzt ist sie wieder da."
+)
+WIEDER_DA = "Die Kaffeemaschine ist wieder mit Home Connect verbunden."
+
+
+def test_waechter_automation_wie_die_yaml_variante() -> None:
+    """Das Skript richtet exakt die Automation aus beispiele/waechter_home_connect.yaml ein."""
+    erwartet = yaml.safe_load(WAECHTER_HOME_CONNECT.read_text(encoding="utf-8"))
+    assert installieren.waechter_config(KAFFEEMASCHINE, ["mobile_app_iphone"]) == erwartet
+
+
+@pytest.mark.parametrize(
+    ("von", "erwartet"), [("05:00:00", "04:30:00"), ("06:00:00", "05:30:00"), ("00:10:00", "23:40:00")]
+)
+def test_kontrollzeit(von: str, erwartet: str) -> None:
+    """Die Morgenkontrolle liegt eine halbe Stunde vor dem Zeitfenster der Kaffee-Automation."""
+    assert installieren.kontrollzeit(von) == erwartet
+
+
+def test_waechter_uebernehmen_ist_nachsichtig() -> None:
+    """Auch eine bearbeitete Wächter-Automation liefert, was noch lesbar ist."""
+    config = installieren.waechter_config(KAFFEEMASCHINE, [HANDY, IPAD])
+    assert installieren.waechter_uebernehmen(config) == {"kaffeemaschine": KAFFEEMASCHINE, "handys": [HANDY, IPAD]}
+    ohne = installieren.waechter_config(KAFFEEMASCHINE, [])
+    assert installieren.waechter_uebernehmen(ohne) == {"kaffeemaschine": KAFFEEMASCHINE, "handys": []}
+    assert installieren.waechter_uebernehmen({"triggers": "kaputt", "actions": config["actions"]}) == {}
+    assert installieren.waechter_uebernehmen({}) == {}
+
+
+def test_lauf_erklaeren_waechter() -> None:
+    """Die Läufe des Wächters werden zu einem Satz – je nach Auslöser und Ergebnis."""
+
+    def lauf(trace: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        return {"timestamp": {"start": "2026-12-02T09:50:00+00:00"}, "trace": trace, **extra}
+
+    def ausloeser(kennung: str) -> dict[str, Any]:
+        return {"trigger/0": [{"changed_variables": {"trigger": {"id": kennung, "platform": "state"}}}]}
+
+    neu_geladen = {"action/1": [{"result": {"choice": 0}}]}
+    weiter_weg = lauf({**ausloeser("weg"), **neu_geladen, "action/1/choose/0/sequence/2": [{"result": {"choice": "then"}}]})
+    assert installieren.lauf_erklaeren(weiter_weg, "waechter", zone=BERLIN) == (
+        "  02.12. 10:50:00  Maschine 30 Min. nicht verbunden → Home Connect neu geladen, Maschine weiter nicht "
+        "verbunden – gemeldet."
+    )
+    wieder = lauf({**ausloeser("morgens"), **neu_geladen, "action/1/choose/0/sequence/2": [{"result": {"choice": "else"}}]})
+    assert installieren.lauf_erklaeren(wieder, "waechter").endswith(
+        "  Morgenkontrolle → Home Connect neu geladen, Maschine wieder verbunden – gemeldet."
+    )
+    schief = lauf({**ausloeser("abends"), **neu_geladen}, error="Dienst nicht gefunden", script_execution="error")
+    assert installieren.lauf_erklaeren(schief, "waechter").endswith(
+        "  Abendkontrolle → Home Connect neu geladen – Fehler: Dienst nicht gefunden."
+    )
+    von_selbst = lauf({**ausloeser("wieder_da"), "action/1": [{"result": {"choice": 1}}]})
+    assert installieren.lauf_erklaeren(von_selbst, "waechter").endswith("  Maschine wieder verbunden → wieder verbunden – gemeldet.")
+    kurz = lauf(ausloeser("wieder_da"))
+    assert installieren.lauf_erklaeren(kurz, "waechter").endswith("  Maschine wieder verbunden → nichts zu tun (war nur kurz weg).")
+    beschaeftigt = lauf(ausloeser("wieder_da"), script_execution="failed_single")
+    assert installieren.lauf_erklaeren(beschaeftigt, "waechter").endswith(
+        "  Maschine wieder verbunden → übersprungen, der Wächter war gerade mit dem Neuladen beschäftigt."
+    )
+    nichts = lauf(ausloeser("abends"))
+    assert installieren.lauf_erklaeren(nichts, "waechter").endswith("  Abendkontrolle → nichts zu tun (Maschine verbunden).")
+
+
+@pytest.fixture
+def dienste_beschreibbar(monkeypatch: pytest.MonkeyPatch) -> None:
+    """/api/services beschreibt alle Dienste – dafür lädt Home Assistant sämtliche Basis-Komponenten, von denen in
+    der Testumgebung Abhängigkeiten fehlen (Kamera, Sprachassistent …). Für die Beschreibung von notify reicht notify."""
+    monkeypatch.setattr("homeassistant.helpers.service._base_components", lambda: {"notify": notify})
+
+
+def handy(hass: HomeAssistant, name: str = HANDY) -> list[ServiceCall]:
+    """Ein Gerät mit der Home-Assistant-App: der Dienst notify.mobile_app_… – sammelt, was er bekommt."""
+    anrufe: list[ServiceCall] = []
+
+    @callback
+    def merken(anruf: ServiceCall) -> None:
+        anrufe.append(anruf)
+
+    hass.services.async_register("notify", name, merken)
+    return anrufe
+
+
+def meldungen(hass: HomeAssistant) -> list[tuple[str, str]]:
+    """Die Meldungen in Home Assistant (Benachrichtigungen): (Titel, Text)."""
+    return [
+        (str(meldung["title"]), str(meldung["message"]))
+        for meldung in persistent_notification._async_get_or_create_notifications(hass).values()
+    ]
+
+
+async def bis_zur_ruhe(hass: HomeAssistant) -> bool:
+    """Lässt Home Assistant arbeiten, bis der Wächter fertig ist – oder nach dem Neuladen auf die Maschine wartet
+    (True). Dann steht sein Zeitlimit als Timer, den die eingefrorene Uhr nicht ablaufen lässt; darauf zu warten
+    (async_block_till_done) würde nie enden."""
+    automation = f"automation.{installieren.WAECHTER_AUTOMATION_ID}"
+    ruhig = 0
+    for _ in range(20000):
+        await asyncio.sleep(0)
+        if any(
+            isinstance(timer, asyncio.TimerHandle)
+            and not timer.cancelled()
+            and abs(timer.when() - hass.loop.time() - installieren.WAECHTER_WARTEN * 60) < 1
+            for timer in get_scheduled_timer_handles(hass.loop)
+        ):
+            return True
+        zustand = hass.states.get(automation)
+        # Ein Lauf meldet sich erst nach ein paar Runden als „current“ – deshalb eine Weile lang nichts heißt fertig.
+        ruhig = ruhig + 1 if zustand is None or not zustand.attributes.get("current") else 0
+        if ruhig >= 200:
+            return False
+    raise AssertionError("Der Wächter kommt nicht zur Ruhe")
+
+
+async def uhr_vor(hass: HomeAssistant, freezer: FrozenDateTimeFactory, **dauer: int) -> bool:
+    """Lässt die Uhr vorrücken und feuert alles, was bis dahin fällig ist – wie die Zeit in echt. True, wenn der
+    Wächter danach auf die Maschine wartet."""
+    freezer.tick(timedelta(**dauer))
+    return await ausgeloest(hass)
+
+
+async def uhr_auf(hass: HomeAssistant, freezer: FrozenDateTimeFactory, uhrzeit: str, tag: str) -> bool:
+    """Stellt die Uhr auf diese Zeit und feuert alles, was bis dahin fällig ist."""
+    freezer.move_to(um(uhrzeit, tag))
+    return await ausgeloest(hass)
+
+
+async def ausgeloest(hass: HomeAssistant) -> bool:
+    async_fire_time_changed(hass)
+    wartet = await bis_zur_ruhe(hass)
+    if not wartet:
+        await hass.async_block_till_done()
+    return wartet
+
+
+@pytest.mark.usefixtures("dienste_beschreibbar")
+async def test_waechter_laedt_home_connect_neu(
+    freezer: FrozenDateTimeFactory,
+    home_assistant: HomeAssistant,
+    client: TestClient,
+    hass_admin_user: MockUser,
+    home_connect: HomeConnectEinrichten,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Der Wächter: 30 Minuten „nicht verfügbar“ → Home Connect neu laden → Meldung in Home Assistant und tagsüber
+    aufs Handy; kommt die Maschine von selbst wieder, meldet er das; morgens um 4:30 und abends um 20:00 prüft er –
+    und --pruefen erklärt seine Läufe."""
+    freezer.move_to(um("10:00:00", "2026-12-02"))
+    stoerung: dict[str, Any] = {}
+    eintrag = await home_connect({**KAFFEEVOLLAUTOMAT, **GESCHIRRSPUELER_GERAET}, stoerung=stoerung)
+    anrufe = handy(home_assistant)
+    token = frischer_token(home_assistant, hass_admin_user)
+
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", token, "--waechter")
+    assert code == 0, fehler
+    assert (
+        f"✓ Meldung aufs Handy: notify.{HANDY} (zwischen 07:00 und 22:00 Uhr – nachts nur in Home Assistant)" in ausgabe
+    )
+    assert f"✓ Automation angelegt: „{installieren.WAECHTER_ALIAS}“" in ausgabe
+    assert (
+        f"  Ist {KAFFEEMASCHINE} 30 Minuten „nicht verfügbar“, lädt der Wächter Home Connect neu und meldet, ob die "
+        "Maschine wieder da ist. Kontrolle außerdem um 04:30 und 20:00 Uhr." in ausgabe
+    )
+    assert "Der Wächter lädt Home Connect neu, wenn die Maschine länger nicht verfügbar ist, und meldet sich dann." in ausgabe
+    assert f"bzw. „{installieren.WAECHTER_ALIAS}“." in ausgabe
+    automationen = {automation["id"]: automation for automation in gespeicherte_automationen(home_assistant)}
+    assert set(automationen) == {installieren.AUTOMATION_ID, installieren.WAECHTER_AUTOMATION_ID}
+    assert automationen[installieren.WAECHTER_AUTOMATION_ID] == {
+        "id": installieren.WAECHTER_AUTOMATION_ID,
+        **installieren.waechter_config(KAFFEEMASCHINE, [HANDY]),
+    }
+    # Die Vorlage für „seit“ verträgt auch eine Entität, die es (noch) nicht gibt.
+    vorlage = installieren.waechter_config("switch.gibt_es_nicht", [])["actions"][0]["variables"]["seit"]
+    assert template.Template(vorlage, home_assistant).async_render({"trigger": {"id": "weg"}}) == "einiger Zeit"
+
+    # 10:19: Home Connect bleibt mit „Fehler beim Einrichten“ stehen (wie bei Jens am 2.12.) – die Maschine ist weg.
+    freezer.move_to(um("10:19:00", "2026-12-02"))
+    stoerung["fehler"] = ValueError("Kaputt: die Home-Connect-Server antworten nicht")
+    await home_assistant.config_entries.async_reload(eintrag.entry_id)
+    await home_assistant.async_block_till_done()
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "unavailable"
+    versuche = stoerung["versuche"]
+
+    # Nach 30 Minuten greift der Wächter ein: Neuladen – vergeblich –, bis zu drei Minuten warten, dann melden.
+    assert await uhr_vor(home_assistant, freezer, minutes=31)  # er wartet auf die Maschine
+    assert stoerung["versuche"] == versuche + 1
+    assert meldungen(home_assistant) == []
+    assert not await uhr_vor(home_assistant, freezer, minutes=3)
+    erwartet = ("Kaffeemaschine nicht verbunden", NICHT_VERBUNDEN.format(seit="02.12. 10:19"))
+    assert meldungen(home_assistant) == [erwartet]
+    assert [(anruf.data["title"], anruf.data["message"]) for anruf in anrufe] == [erwartet]
+
+    # 12:00: Die Maschine kommt von selbst wieder – der Wächter meldet auch das (die alte Meldung ersetzt er).
+    freezer.move_to(um("12:00:00", "2026-12-02"))
+    stoerung["fehler"] = None
+    await home_assistant.config_entries.async_reload(eintrag.entry_id)
+    await home_assistant.async_block_till_done()
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "off"
+    assert meldungen(home_assistant) == [("Kaffeemaschine wieder verbunden", WIEDER_DA)]
+    assert len(anrufe) == 2 and anrufe[-1].data["message"] == WIEDER_DA
+
+    # 12:10: Ein kurzer Wackler ist keine Meldung wert.
+    freezer.move_to(um("12:10:00", "2026-12-02"))
+    maschine_verfuegbar(home_assistant, False)
+    assert not await uhr_vor(home_assistant, freezer, minutes=2)
+    maschine_verfuegbar(home_assistant, True)
+    await home_assistant.async_block_till_done()
+    assert len(anrufe) == 2 and len(meldungen(home_assistant)) == 1
+
+    # 20:00: Die Abendkontrolle findet alles in Ordnung.
+    assert not await uhr_auf(home_assistant, freezer, "20:01:00", "2026-12-02")
+    assert stoerung["versuche"] == versuche + 2  # das Neuladen um 12:00 – sonst keins
+
+    # 23:00: wieder weg. Um 23:31 lädt der Wächter vergeblich neu – nachts bleibt die Meldung in Home Assistant.
+    freezer.move_to(um("23:00:00", "2026-12-02"))
+    stoerung["fehler"] = ValueError("Kaputt")
+    await home_assistant.config_entries.async_reload(eintrag.entry_id)
+    await home_assistant.async_block_till_done()
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "unavailable"
+    assert await uhr_vor(home_assistant, freezer, minutes=31)
+    assert not await uhr_vor(home_assistant, freezer, minutes=3)
+    assert meldungen(home_assistant) == [("Kaffeemaschine nicht verbunden", NICHT_VERBUNDEN.format(seit="02.12. 23:00"))]
+    assert len(anrufe) == 2
+
+    # Die Morgenkontrolle um 04:30 lädt noch einmal neu – diesmal klappt es. Aufs Handy kommt nachts nichts.
+    stoerung["fehler"] = None
+    versuche = stoerung["versuche"]
+    assert not await uhr_auf(home_assistant, freezer, "04:31:00", "2026-12-03")
+    assert stoerung["versuche"] == versuche + 1
+    assert home_assistant.states.get(KAFFEEMASCHINE).state == "off"
+    assert meldungen(home_assistant) == [("Kaffeemaschine wieder verbunden", NEU_GELADEN.format(seit="02.12. 23:00"))]
+    assert len(anrufe) == 2
+
+    # --pruefen erklärt den Wächter: Stand jetzt und seine letzten Läufe (mehr als fünf merkt sich Home Assistant nicht).
+    token = frischer_token(home_assistant, hass_admin_user)
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", token, "--pruefen", "--tage", "1")
+    assert code == 0, fehler
+    zeilen = ausgabe.splitlines()
+    assert (
+        f"  Automation „{installieren.WAECHTER_ALIAS}“: eingeschaltet, zuletzt ausgelöst 04:31 – meldet aufs Handy: "
+        f"notify.{HANDY}" in zeilen
+    )
+    anfang = zeilen.index(f"Letzte Läufe „{installieren.WAECHTER_ALIAS}“:")
+    # Um 04:31 kam die Maschine wieder, während der Wächter noch neu lud – diesen Auslöser ließ er aus (mode: single).
+    assert zeilen[anfang + 1 : anfang + 6] == [
+        "  03.12. 04:31:00  Morgenkontrolle → Home Connect neu geladen, Maschine wieder verbunden – gemeldet.",
+        "  03.12. 04:31:00  Maschine wieder verbunden → übersprungen, der Wächter war gerade mit dem Neuladen beschäftigt.",
+        "  02.12. 23:31:00  Maschine 30 Min. nicht verbunden → Home Connect neu geladen, Maschine weiter nicht verbunden – gemeldet.",
+        "  02.12. 20:01:00  Abendkontrolle → nichts zu tun (Maschine verbunden).",
+        "  02.12. 12:12:00  Maschine wieder verbunden → nichts zu tun (war nur kurz weg).",
+    ]
+    assert zeilen[anfang + 6].startswith(f"Letzte Läufe „{installieren.ALIAS}“:")
+
+    # --waechter aus entfernt ihn wieder.
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", token, "--waechter", "aus")
+    assert code == 0, fehler
+    assert f"✓ Automation entfernt: „{installieren.WAECHTER_ALIAS}“" in ausgabe
+    assert [automation["id"] for automation in gespeicherte_automationen(home_assistant)] == [installieren.AUTOMATION_ID]
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", token, "--pruefen", "--tage", "1")
+    assert code == 0, fehler
+    assert (
+        "  Kein Wächter eingerichtet – python3 installieren.py --waechter lädt Home Connect von selbst neu, wenn die "
+        "Maschine 30 Minuten „nicht verfügbar“ ist, und meldet sich dann." in ausgabe.splitlines()
+    )
+    assert "Letzte Läufe „Wächter" not in ausgabe
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", token, "--waechter", "aus")
+    assert code == 0, fehler
+    assert "✓ Es gab keine Wächter-Automation – nichts zu entfernen." in ausgabe
+
+
+@pytest.mark.usefixtures("kaffeemaschine", "dienste_beschreibbar")
+async def test_waechter_handys_waehlen(
+    home_assistant: HomeAssistant,
+    client: TestClient,
+    hass_access_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wohin der Wächter meldet: ohne Gerät nur in Home Assistant; mehrere Geräte zur Wahl im Terminal (sonst alle);
+    --benachrichtigen gibt sie vor, „keine“ schaltet das Handy ab; die Wahl bleibt beim nächsten Aufruf."""
+    # Noch kein Gerät mit der App – und erst mal nur anzeigen.
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--waechter", "--nur-anzeigen"
+    )
+    assert code == 0, fehler
+    assert "⚠ Kein Gerät mit der Home-Assistant-App gefunden (kein Dienst notify.mobile_app_…)" in ausgabe
+    assert "Und diese Automation als Wächter über die Verbindung zu Home Connect:" in ausgabe
+    assert '"action": "homeassistant.reload_config_entry"' in ausgabe
+    assert '"action": "notify.' not in ausgabe
+    assert gespeicherte_automationen(home_assistant) == []
+
+    # Zwei Geräte: im Terminal wählen.
+    handy(home_assistant, HANDY)
+    handy(home_assistant, IPAD)
+    with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=["2"]):
+        code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token, "--waechter")
+    assert code == 0, fehler
+    assert (
+        "Mehrere Geräte mit der Home-Assistant-App gefunden – auf welche soll der Wächter melden? (mehrere möglich)"
+        in ausgabe
+    )
+    assert f"  1) notify.{IPAD}" in ausgabe and f"  2) notify.{HANDY}" in ausgabe
+    assert f"✓ Meldung aufs Handy: notify.{HANDY} (" in ausgabe
+
+    def handys() -> list[str]:
+        automationen = {automation["id"]: automation for automation in gespeicherte_automationen(home_assistant)}
+        return installieren.waechter_uebernehmen(automationen[installieren.WAECHTER_AUTOMATION_ID])["handys"]
+
+    assert handys() == [HANDY]
+
+    # Ohne Angabe bleibt die Wahl – auch ohne Terminal.
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token)
+    assert code == 0, fehler
+    assert "✓ Die Wächter-Automation gibt es schon – sie wird übernommen, soweit nichts anderes angegeben ist." in ausgabe
+    assert f"✓ Meldung aufs Handy: notify.{HANDY} (" in ausgabe
+    assert f"✓ Automation aktualisiert: „{installieren.WAECHTER_ALIAS}“" in ausgabe
+    assert handys() == [HANDY]
+
+    # --benachrichtigen gibt die Geräte vor (mit oder ohne „notify.“) – ein unbekannter Dienst wird abgelehnt.
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token,
+        "--waechter", "--benachrichtigen", f"notify.{HANDY}", "--benachrichtigen", IPAD,
+    )
+    assert code == 0, fehler
+    assert f"✓ Meldung aufs Handy: notify.{HANDY}, notify.{IPAD} (" in ausgabe
+    assert handys() == [HANDY, IPAD]
+    code, _, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--waechter", "--benachrichtigen", "notify.telegram"
+    )
+    assert code == 1
+    assert (
+        "Den Benachrichtigungsdienst notify.telegram gibt es in Home Assistant nicht. Vorhanden: "
+        f"notify.{IPAD}, notify.{HANDY}." in fehler
+    )
+    # „keine“: nur Home Assistant – das gilt auch beim nächsten Aufruf. Zum vorhandenen Wächter reicht --benachrichtigen.
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--benachrichtigen", "keine"
+    )
+    assert code == 0, fehler
+    assert "✓ Der Wächter meldet nur in Home Assistant, nicht aufs Handy." in ausgabe
+    assert handys() == []
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token)
+    assert code == 0, fehler
+    assert "✓ Der Wächter meldet nur in Home Assistant, nicht aufs Handy." in ausgabe
+    code, _, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--benachrichtigen", "keine", "--benachrichtigen", IPAD
+    )
+    assert code == 1 and "--benachrichtigen keine und ein Dienst passen nicht zusammen." in fehler
+
+    # Ohne Terminal und ohne Vorgabe bekommen alle Geräte die Meldung – mit Hinweis.
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token, "--waechter", "aus")
+    assert code == 0, fehler
+    code, ausgabe, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token, "--waechter")
+    assert code == 0, fehler
+    assert "  Alle Geräte mit der Home-Assistant-App bekommen die Meldung – einschränken mit --benachrichtigen notify.…" in ausgabe
+    assert f"✓ Meldung aufs Handy: notify.{IPAD}, notify.{HANDY} (" in ausgabe
+    assert handys() == [IPAD, HANDY]
+
+    # --benachrichtigen ohne Wächter – oder zusammen mit „aus“ – passt nicht.
+    code, ausgabe, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--waechter", "aus", "--nur-anzeigen"
+    )
+    assert code == 0, fehler
+    assert f"Die Automation „{installieren.WAECHTER_ALIAS}“ würde entfernt." in ausgabe
+    code, _, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--waechter", "aus", "--benachrichtigen", "keine"
+    )
+    assert code == 1 and "--waechter aus und --benachrichtigen passen nicht zusammen." in fehler
+    code, _, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token, "--waechter", "aus")
+    assert code == 0, fehler
+    code, _, fehler = await skript(
+        home_assistant, client, capsys, "--token", hass_access_token, "--benachrichtigen", f"notify.{IPAD}"
+    )
+    assert code == 1 and "--benachrichtigen gehört zum Wächter: bitte --waechter mit angeben." in fehler
+    assert [automation["id"] for automation in gespeicherte_automationen(home_assistant)] == [installieren.AUTOMATION_ID]
