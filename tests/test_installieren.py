@@ -27,7 +27,6 @@ import yaml
 from aiohttp.test_utils import TestClient
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.auth import auth_provider_from_config
-from homeassistant.components.api import APIErrorLog
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.button import ButtonEntity
 from homeassistant.components.number import NumberEntity
@@ -4653,12 +4652,22 @@ async def test_pruefen_zeigt_home_connect_fehler_und_laedt_neu(
     assert len(gespeicherte_automationen(home_assistant)) == 1
 
 
+@pytest.fixture
+def protokolldatei(hass: HomeAssistant, tmp_path: Path) -> Path:
+    """Home Assistant kennt seine Protokolldatei (in echt home-assistant.log) und bietet sie unter /api/error_log
+    an – das richtet die API beim Start ein, deshalb muss die Datei vor „home_assistant“ bekannt sein."""
+    datei = tmp_path / "home-assistant.log"
+    datei.write_text("")
+    hass.data["logging"] = str(datei)
+    return datei
+
+
 async def test_pruefen_liest_die_protokolldatei(
+    protokolldatei: Path,
     home_assistant: HomeAssistant,
     client: TestClient,
     hass_access_token: str,
     home_connect: HomeConnectEinrichten,
-    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Ohne Systemprotokoll (oder wenn die Meldung dort schon verdrängt ist) liest --pruefen die Protokolldatei."""
@@ -4666,12 +4675,7 @@ async def test_pruefen_liest_die_protokolldatei(
     eintrag = await home_connect({**KAFFEEVOLLAUTOMAT, **GESCHIRRSPUELER_GERAET}, stoerung=stoerung)
     code, _, fehler = await skript(home_assistant, client, capsys, "--token", hass_access_token)
     assert code == 0, fehler
-    # Wie in echt: Home Assistant kennt seine Protokolldatei und bietet sie unter /api/error_log an (die
-    # Testumgebung schreibt keine, deshalb hier von Hand).
-    protokolldatei = tmp_path / "home-assistant.log"
     protokolldatei.write_text(PROTOKOLLDATEI)
-    home_assistant.data["logging"] = str(protokolldatei)
-    home_assistant.http.register_view(APIErrorLog)
     stoerung["fehler"] = ValueError("Kaputt")
     await home_assistant.config_entries.async_reload(eintrag.entry_id)
     await home_assistant.async_block_till_done()
