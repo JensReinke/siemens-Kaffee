@@ -1,0 +1,140 @@
+# Dritte Automation (optional): der Wächter. Ist die Kaffeemaschine 30 Minuten
+# „nicht verfügbar“ – Home Connect hat keine Verbindung zu ihr –, lädt er die
+# Home-Connect-Integration neu, wartet bis zu drei Minuten auf die Maschine und
+# meldet das Ergebnis in Home Assistant (zwischen 7 und 22 Uhr auch aufs Handy).
+# Morgens eine halbe Stunde vor dem Zeitfenster der Kaffee-Automation und abends
+# um 20:00 Uhr prüft er zusätzlich – falls Home Connect schon beim Start von
+# Home Assistant stehen geblieben ist. Kommt die Maschine von selbst wieder,
+# nachdem sie länger weg war, meldet er auch das.
+# Einfügen wie beispiele/automation_ohne_blueprint.yaml: Einstellungen →
+# Automationen & Szenen → Automation erstellen → Neue Automation erstellen →
+# Menü (⋮) → „In YAML bearbeiten“ → diesen Inhalt einfügen → die mit
+# „<- anpassen“ markierten Stellen ändern → Speichern.
+# Per Skript: python3 installieren.py --waechter
+alias: "Wächter: Kaffeemaschine nicht mit Home Connect verbunden"
+description: >-
+  Ist die Kaffeemaschine 30 Minuten „nicht verfügbar“, lädt der Wächter Home Connect neu und
+  meldet in Home Assistant (tagsüber auch aufs Handy), ob sie wieder da ist. Morgens um 04:30
+  und abends um 20:00 Uhr prüft er zusätzlich.
+mode: single
+max_exceeded: silent  # während er wartet, bleiben weitere Auslöser ohne Meldung unbeachtet
+triggers:
+  - trigger: state
+    entity_id: switch.kaffeevollautomat_einschalter  # <- anpassen
+    to: unavailable
+    for:
+      minutes: 30
+    id: weg
+  - trigger: time
+    at: "04:30:00"  # <- anpassen: eine halbe Stunde vor dem Zeitfenster der Kaffee-Automation
+    id: morgens
+  - trigger: time
+    at: "20:00:00"
+    id: abends
+  - trigger: state
+    entity_id: switch.kaffeevollautomat_einschalter  # <- anpassen
+    from: unavailable
+    to:
+      - "on"
+      - "off"
+    id: wieder_da
+actions:
+  # Seit wann die Maschine weg ist – vor dem Neuladen gemerkt, denn danach kann der Zustand
+  # „nicht verfügbar“ in Home Assistant von vorn beginnen.
+  - variables:
+      seit: >-
+        {% set alt = states['switch.kaffeevollautomat_einschalter'] %}{{ (alt.last_changed | as_local).strftime('%d.%m. %H:%M') ~ ' Uhr' if alt else 'einiger Zeit' }}
+  - choose:
+      - alias: "Länger nicht verbunden: Home Connect neu laden"
+        conditions:
+          - condition: trigger
+            id:
+              - weg
+              - morgens
+              - abends
+          - condition: state
+            entity_id: switch.kaffeevollautomat_einschalter  # <- anpassen
+            state: unavailable
+            for:
+              minutes: 5
+        sequence:
+          - action: homeassistant.reload_config_entry
+            target:
+              entity_id: switch.kaffeevollautomat_einschalter  # <- anpassen
+            continue_on_error: true
+          - wait_template: "{{ not is_state('switch.kaffeevollautomat_einschalter', 'unavailable') }}"
+            timeout:
+              minutes: 3
+            continue_on_timeout: true
+          - if:
+              - condition: state
+                entity_id: switch.kaffeevollautomat_einschalter  # <- anpassen
+                state: unavailable
+            then:
+              - action: persistent_notification.create
+                data:
+                  notification_id: siemens_kaffee_waechter
+                  title: Kaffeemaschine nicht verbunden
+                  message: >-
+                    Die Kaffeemaschine ist seit {{ seit }} nicht mit Home Connect verbunden – auch nach dem
+                    Neuladen von Home Connect nicht. Hilft meist: die Maschine 30 Sekunden vom Strom trennen
+                    und im Standby im WLAN lassen. Sonst in Home Assistant unter Einstellungen → Geräte &
+                    Dienste → Home Connect nachsehen (steht dort eine Meldung zur Anmeldung?).
+              - if:
+                  - condition: time
+                    after: "07:00:00"
+                    before: "22:00:00"
+                then:
+                  - action: notify.mobile_app_iphone  # <- anpassen: das Handy mit der Home-Assistant-App
+                    data:
+                      title: Kaffeemaschine nicht verbunden
+                      message: >-
+                        Die Kaffeemaschine ist seit {{ seit }} nicht mit Home Connect verbunden – auch nach dem
+                        Neuladen von Home Connect nicht. Hilft meist: die Maschine 30 Sekunden vom Strom trennen
+                        und im Standby im WLAN lassen. Sonst in Home Assistant unter Einstellungen → Geräte &
+                        Dienste → Home Connect nachsehen (steht dort eine Meldung zur Anmeldung?).
+                    continue_on_error: true
+            else:
+              - action: persistent_notification.create
+                data:
+                  notification_id: siemens_kaffee_waechter
+                  title: Kaffeemaschine wieder verbunden
+                  message: >-
+                    Die Kaffeemaschine war seit {{ seit }} nicht mit Home Connect verbunden. Der Wächter hat
+                    Home Connect neu geladen – jetzt ist sie wieder da.
+              - if:
+                  - condition: time
+                    after: "07:00:00"
+                    before: "22:00:00"
+                then:
+                  - action: notify.mobile_app_iphone  # <- anpassen
+                    data:
+                      title: Kaffeemaschine wieder verbunden
+                      message: >-
+                        Die Kaffeemaschine war seit {{ seit }} nicht mit Home Connect verbunden. Der Wächter hat
+                        Home Connect neu geladen – jetzt ist sie wieder da.
+                    continue_on_error: true
+      - alias: Von selbst wieder verbunden
+        conditions:
+          - condition: trigger
+            id: wieder_da
+          # Nur nach einer längeren Pause – ein kurzer Wackler ist keine Meldung wert.
+          - condition: template
+            value_template: >-
+              {{ trigger.from_state is not none and (now() - trigger.from_state.last_changed).total_seconds() >= 1800 }}
+        sequence:
+          - action: persistent_notification.create
+            data:
+              notification_id: siemens_kaffee_waechter
+              title: Kaffeemaschine wieder verbunden
+              message: Die Kaffeemaschine ist wieder mit Home Connect verbunden.
+          - if:
+              - condition: time
+                after: "07:00:00"
+                before: "22:00:00"
+            then:
+              - action: notify.mobile_app_iphone  # <- anpassen
+                data:
+                  title: Kaffeemaschine wieder verbunden
+                  message: Die Kaffeemaschine ist wieder mit Home Connect verbunden.
+                continue_on_error: true

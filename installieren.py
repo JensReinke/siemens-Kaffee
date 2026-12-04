@@ -105,6 +105,20 @@ HELLIGKEIT_HINWEIS = (
     "des Bewegungsmelders in der Küche (Homematic IP: „Beleuchtungsstärke“) – oder ein Sensor, der "
     "„Helligkeit“, „Beleuchtungsstärke“ oder „Illumination“ heißt und eine Zahl meldet."
 )
+# Die dritte Automation für --waechter: Ist die Kaffeemaschine länger „nicht verfügbar“,
+# lädt der Wächter Home Connect neu und meldet, ob sie wieder da ist.
+WAECHTER_AUTOMATION_ID = "siemens_kaffee_waechter"
+WAECHTER_ALIAS = "Wächter: Kaffeemaschine nicht mit Home Connect verbunden"
+WAECHTER_AN = "an"  # --waechter ohne Wert
+WAECHTER_AUS = "aus"  # --waechter aus: den Wächter wieder entfernen
+WAECHTER_MINUTEN = 30  # so lange darf die Maschine „nicht verfügbar“ sein, bevor der Wächter eingreift
+WAECHTER_KURZ = 5  # bei den Kontrollen morgens und abends reichen so viele Minuten (kein Wackler, kein Neustart)
+WAECHTER_WARTEN = 3  # so viele Minuten wartet der Wächter nach dem Neuladen auf die Maschine
+WAECHTER_ABENDS = "20:00:00"  # die Abendkontrolle; die Morgenkontrolle liegt WAECHTER_MINUTEN vor dem Zeitfenster
+HANDY_VON, HANDY_BIS = "07:00:00", "22:00:00"  # nur dann aufs Handy – nachts bleibt die Meldung in Home Assistant
+HANDY_DIENSTE = "mobile_app_"  # so heißen die Benachrichtigungsdienste der Home-Assistant-App (notify.mobile_app_…)
+KEINE_HANDYS = "keine"  # --benachrichtigen keine: nur Meldungen in Home Assistant
+WAECHTER_MELDUNG_ID = "siemens_kaffee_waechter"  # Kennung der Meldung in Home Assistant – jede neue ersetzt die alte
 HOME_CONNECT_ANLEITUNG = "https://github.com/JensReinke/siemens-Kaffee#home-connect-einrichten"
 STANDARD_URL = "http://homeassistant.local:8123"
 STANDARD_VON = "05:00"
@@ -307,6 +321,147 @@ def licht_config(
                     {"conditions": [maschine_an], "sequence": [an]},
                 ]
             }
+        ],
+    }
+
+
+def kontrollzeit(von: str, minuten: int = WAECHTER_MINUTEN) -> str:
+    """Die Morgenkontrolle des Wächters: so viele Minuten vor dem Zeitfenster der Kaffee-Automation
+    („05:00:00“ → „04:30:00“)."""
+    stunde, minute = (int(teil) for teil in von.split(":")[:2])
+    gesamt = (stunde * 60 + minute - minuten) % (24 * 60)
+    return f"{gesamt // 60:02d}:{gesamt % 60:02d}:00"
+
+
+def waechter_config(kaffeemaschine: str, handys: list[str], von: str = STANDARD_VON) -> dict[str, Any]:
+    """Die Automation aus beispiele/waechter_home_connect.yaml.
+
+    Ist die Kaffeemaschine WAECHTER_MINUTEN lang „nicht verfügbar“ – Home Connect hat keine
+    Verbindung zu ihr, wie bei Jens am 2.12., als die Integration mit „Fehler beim Einrichten“
+    stehen blieb und die Maschine morgens nicht anging –, lädt der Wächter die Home-Connect-
+    Integration neu (wie --home-connect-neu-laden), wartet bis zu WAECHTER_WARTEN Minuten auf
+    die Maschine und meldet das Ergebnis: in Home Assistant immer, aufs Handy (``handys``:
+    Dienste notify.mobile_app_…) nur zwischen HANDY_VON und HANDY_BIS.
+
+    Morgens vor dem Zeitfenster der Kaffee-Automation (``von``) und abends um WAECHTER_ABENDS
+    prüft er zusätzlich. Das fängt den Fall ab, dass Home Connect schon beim Start von Home
+    Assistant scheitert: Dann ist die Maschine von Anfang an „nicht verfügbar“, kein Zustand
+    ändert sich, und der erste Auslöser bleibt stumm. Kommt die Maschine von selbst wieder,
+    nachdem sie länger weg war, meldet er auch das. ``mode: single`` – während er wartet,
+    bleiben weitere Auslöser unbeachtet (max_exceeded: silent).
+    """
+    nicht_verbunden = {"condition": "state", "entity_id": kaffeemaschine, "state": "unavailable"}
+    # Seit wann die Maschine weg ist – vor dem Neuladen gemerkt, denn danach kann der Zustand
+    # „nicht verfügbar“ in Home Assistant von vorn beginnen.
+    seit = (
+        "{% set alt = states['" + kaffeemaschine + "'] %}"
+        "{{ (alt.last_changed | as_local).strftime('%d.%m. %H:%M') ~ ' Uhr' if alt else 'einiger Zeit' }}"
+    )
+
+    def meldung(titel: str, text: str) -> list[dict[str, Any]]:
+        schritte: list[dict[str, Any]] = [
+            {
+                "action": "persistent_notification.create",
+                "data": {"notification_id": WAECHTER_MELDUNG_ID, "title": titel, "message": text},
+            }
+        ]
+        if handys:
+            schritte.append(
+                {
+                    "if": [{"condition": "time", "after": HANDY_VON, "before": HANDY_BIS}],
+                    "then": [
+                        {
+                            "action": f"notify.{handy}",
+                            "data": {"title": titel, "message": text},
+                            "continue_on_error": True,
+                        }
+                        for handy in handys
+                    ],
+                }
+            )
+        return schritte
+
+    return {
+        "alias": WAECHTER_ALIAS,
+        "description": (
+            f"Ist die Kaffeemaschine {WAECHTER_MINUTEN} Minuten „nicht verfügbar“, lädt der Wächter Home Connect neu "
+            "und meldet in Home Assistant (tagsüber auch aufs Handy), ob sie wieder da ist. Morgens um "
+            f"{kontrollzeit(von)[:5]} und abends um {WAECHTER_ABENDS[:5]} Uhr prüft er zusätzlich."
+        ),
+        "mode": "single",
+        "max_exceeded": "silent",
+        "triggers": [
+            {
+                "trigger": "state",
+                "entity_id": kaffeemaschine,
+                "to": "unavailable",
+                "for": {"minutes": WAECHTER_MINUTEN},
+                "id": "weg",
+            },
+            {"trigger": "time", "at": kontrollzeit(von), "id": "morgens"},
+            {"trigger": "time", "at": WAECHTER_ABENDS, "id": "abends"},
+            # „on“/„off“ statt „alles außer unavailable“: so zählt es nicht, wenn Home Assistant die Entität
+            # beim Neuladen nur kurz entfernt.
+            {"trigger": "state", "entity_id": kaffeemaschine, "from": "unavailable", "to": ["on", "off"], "id": "wieder_da"},
+        ],
+        "actions": [
+            {"variables": {"seit": seit}},
+            {
+                "choose": [
+                    {
+                        "alias": "Länger nicht verbunden: Home Connect neu laden",
+                        "conditions": [
+                            {"condition": "trigger", "id": ["weg", "morgens", "abends"]},
+                            {**nicht_verbunden, "for": {"minutes": WAECHTER_KURZ}},
+                        ],
+                        "sequence": [
+                            {
+                                "action": "homeassistant.reload_config_entry",
+                                "target": {"entity_id": kaffeemaschine},
+                                "continue_on_error": True,
+                            },
+                            {
+                                "wait_template": "{{ not is_state('" + kaffeemaschine + "', 'unavailable') }}",
+                                "timeout": {"minutes": WAECHTER_WARTEN},
+                                "continue_on_timeout": True,
+                            },
+                            {
+                                "if": [nicht_verbunden],
+                                "then": meldung(
+                                    "Kaffeemaschine nicht verbunden",
+                                    "Die Kaffeemaschine ist seit {{ seit }} nicht mit Home Connect verbunden – auch "
+                                    "nach dem Neuladen von Home Connect nicht. Hilft meist: die Maschine 30 Sekunden "
+                                    "vom Strom trennen und im Standby im WLAN lassen. Sonst in Home Assistant unter "
+                                    "Einstellungen → Geräte & Dienste → Home Connect nachsehen (steht dort eine "
+                                    "Meldung zur Anmeldung?).",
+                                ),
+                                "else": meldung(
+                                    "Kaffeemaschine wieder verbunden",
+                                    "Die Kaffeemaschine war seit {{ seit }} nicht mit Home Connect verbunden. Der "
+                                    "Wächter hat Home Connect neu geladen – jetzt ist sie wieder da.",
+                                ),
+                            },
+                        ],
+                    },
+                    {
+                        "alias": "Von selbst wieder verbunden",
+                        "conditions": [
+                            {"condition": "trigger", "id": "wieder_da"},
+                            # Nur nach einer längeren Pause – ein kurzer Wackler ist keine Meldung wert.
+                            {
+                                "condition": "template",
+                                "value_template": (
+                                    "{{ trigger.from_state is not none and "
+                                    f"(now() - trigger.from_state.last_changed).total_seconds() >= {WAECHTER_MINUTEN * 60} }}}}"
+                                ),
+                            },
+                        ],
+                        "sequence": meldung(
+                            "Kaffeemaschine wieder verbunden", "Die Kaffeemaschine ist wieder mit Home Connect verbunden."
+                        ),
+                    },
+                ]
+            },
         ],
     }
 
@@ -1424,6 +1579,51 @@ def licht_uebernehmen(config: dict[str, Any]) -> dict[str, Any]:
     return werte
 
 
+def waechter_uebernehmen(config: dict[str, Any]) -> dict[str, Any]:
+    """Liest Kaffeemaschine und Handys (Dienste notify.…) aus der gespeicherten Wächter-Automation –
+    nachsichtig, falls sie in Home Assistant bearbeitet wurde. Leer, wenn keine Kaffeemaschine drinsteht."""
+    werte: dict[str, Any] = {}
+    for eintrag in _alle_dicts(config.get("triggers")):
+        if eintrag.get("trigger") == "state" and isinstance(eintrag.get("entity_id"), str):
+            werte["kaffeemaschine"] = eintrag["entity_id"]
+            break
+    if not werte:
+        return {}
+    handys: list[str] = []
+    for eintrag in _alle_dicts(config.get("actions")):
+        dienst = eintrag.get("action")
+        if isinstance(dienst, str) and dienst.startswith("notify.") and dienst[7:] not in handys:
+            handys.append(dienst[7:])
+    werte["handys"] = handys
+    return werte
+
+
+def automation_entfernen(ha: HomeAssistant, automation_id: str) -> bool:
+    """Löscht eine unserer Automationen – True, wenn es sie gab."""
+    pfad = f"/api/config/automation/config/{automation_id}"
+    status, text = ha.anfrage("DELETE", pfad)
+    if status == 404 or (status == 400 and "not found" in text.lower()):
+        return False
+    ha._json(status, text, "DELETE", pfad)
+    return True
+
+
+def benachrichtigungsdienste(ha: HomeAssistant) -> list[str]:
+    """Die Benachrichtigungsdienste in Home Assistant, ohne „notify.“ – die Handys mit der
+    Home-Assistant-App heißen mobile_app_…"""
+    for eintrag in ha.get_json("/api/services") or []:
+        if isinstance(eintrag, dict) and eintrag.get("domain") == "notify":
+            dienste = eintrag.get("services")
+            return sorted(dienste) if isinstance(dienste, dict) else []
+    return []
+
+
+def dienst_name(text: str) -> str:
+    """„notify.mobile_app_iphone“ oder „mobile_app_iphone“ → „mobile_app_iphone“."""
+    text = text.strip()
+    return text[7:] if text.startswith("notify.") else text
+
+
 def installieren(
     ha: HomeAssistant, config: dict[str, Any], automation_id: str = AUTOMATION_ID
 ) -> tuple[str, dict[str, Any]]:
@@ -1546,7 +1746,8 @@ def lauf_erklaeren(
 def lauf_ergebnis(
     lauf: dict[str, Any], art: str, grenze: Optional[float] = None, zone: Optional[datetime.tzinfo] = None
 ) -> tuple[str, str, str]:
-    """(Uhrzeit, Auslöser, Ergebnis) eines Laufs aus der Ablaufverfolgung – siehe lauf_erklaeren."""
+    """(Uhrzeit, Auslöser, Ergebnis) eines Laufs aus der Ablaufverfolgung – siehe lauf_erklaeren.
+    ``art`` „waechter“ erklärt die Läufe des Wächters."""
     trace = lauf.get("trace") or {}
     zeit = zeit_lesen((lauf.get("timestamp") or {}).get("start"))
     wann = f"{zeit.astimezone(zone):%d.%m. %H:%M:%S}" if zeit else "unbekannte Zeit"
@@ -1565,6 +1766,13 @@ def lauf_ergebnis(
             "aus": "Maschine aus",
             "hell": f"Helligkeit {zustand} (hell)" if zustand else "Helligkeit gestiegen",
             "dunkel": f"Helligkeit {zustand} (dunkel)" if zustand else "Helligkeit gesunken",
+        }.get(str(kennung), lauf.get("trigger") or "unbekannter Auslöser")
+    elif art == "waechter":
+        wer = {
+            "weg": f"Maschine {WAECHTER_MINUTEN} Min. nicht verbunden",
+            "morgens": "Morgenkontrolle",
+            "abends": "Abendkontrolle",
+            "wieder_da": "Maschine wieder verbunden",
         }.get(str(kennung), lauf.get("trigger") or "unbekannter Auslöser")
     else:
         wer = f"Alarmanlage → {zustand}" if zustand else (lauf.get("trigger") or "unbekannter Auslöser")
@@ -1586,6 +1794,22 @@ def lauf_ergebnis(
             was = "Licht eingeschaltet"
         else:
             was = "nichts zu tun (Maschine aus)"
+    elif art == "waechter":
+        wahl = _ergebnis(trace, "action/1").get("choice")
+        if wahl == 0:
+            danach = _ergebnis(trace, "action/1/choose/0/sequence/2").get("choice")
+            if danach == "then":
+                was = "Home Connect neu geladen, Maschine weiter nicht verbunden – gemeldet"
+            elif danach == "else":
+                was = "Home Connect neu geladen, Maschine wieder verbunden – gemeldet"
+            else:
+                was = "Home Connect neu geladen"
+        elif wahl == 1:
+            was = "wieder verbunden – gemeldet"
+        elif kennung == "wieder_da":
+            was = "nichts zu tun (war nur kurz weg)"
+        else:
+            was = "nichts zu tun (Maschine verbunden)"
     else:
         if _ergebnis(trace, "condition/0").get("result") is False:
             was = "außerhalb des Zeitfensters"
@@ -1597,6 +1821,9 @@ def lauf_ergebnis(
             was = "Bedingung nicht erfüllt"
     fehler = lauf.get("error")
     ausfuehrung = lauf.get("script_execution")
+    if art == "waechter" and ausfuehrung == "failed_single" and not fehler:
+        # Der Wächter lief gerade (mode: single) – etwa kam die Maschine wieder, während er noch neu lud.
+        return wann, wer, "übersprungen, der Wächter war gerade mit dem Neuladen beschäftigt"
     # „failed_conditions“ heißt nur: eine Bedingung traf nicht zu – das steht schon im Ergebnis.
     if fehler or (ausfuehrung and ausfuehrung not in ("finished", "failed_conditions")):
         if art == "kaffee" and "action/0" in trace:
@@ -2404,6 +2631,31 @@ def pruefung(
     zeilen.append(f"  Kaffeemaschine {kaffeemaschine}: {an_aus(maschine)}{seit(maschine)}")
     maschine_offline = (maschine or {}).get("state") in ("unavailable", "unknown")
     zeilen += ["  " + z for z in home_connect_status(ha, zone, maschine_offline)]
+    waechter_einst = waechter_uebernehmen(vorhandene_automation(ha, WAECHTER_AUTOMATION_ID) or {})
+    waechter = automation_zustand(zustaende, WAECHTER_AUTOMATION_ID)
+    if not waechter_einst and waechter is None:
+        zeilen.append(
+            "  Kein Wächter eingerichtet – python3 installieren.py --waechter lädt Home Connect von selbst neu, "
+            f"wenn die Maschine {WAECHTER_MINUTEN} Minuten „nicht verfügbar“ ist, und meldet sich dann."
+        )
+    elif waechter is None:
+        zeilen.append(
+            f"  ⚠ Automation „{WAECHTER_ALIAS}“: nicht geladen – in Home Assistant unter Einstellungen → "
+            "Automationen nachsehen"
+        )
+    else:
+        ausgeloest = zeit_lesen((waechter.get("attributes") or {}).get("last_triggered"))
+        handys = waechter_einst.get("handys") or []
+        zeilen.append(
+            f"  Automation „{WAECHTER_ALIAS}“: "
+            + ("eingeschaltet" if waechter.get("state") == "on" else "⚠ AUSGESCHALTET – so wacht sie nicht")
+            + (f", zuletzt ausgelöst {_uhr(ausgeloest, zone, heute)}" if ausgeloest else ", noch nie ausgelöst")
+            + (
+                " – meldet aufs Handy: " + ", ".join(f"notify.{handy}" for handy in handys)
+                if handys
+                else " – meldet nur in Home Assistant"
+            )
+        )
 
     try:
         morgen = morgen_bericht(ha, haupt, zustaende, zone, tage, jetzt)
@@ -2464,9 +2716,12 @@ def pruefung(
 
     for automation_id, alias, art in (
         (LICHT_AUTOMATION_ID, LICHT_ALIAS, "licht"),
+        (WAECHTER_AUTOMATION_ID, WAECHTER_ALIAS, "waechter"),
         (AUTOMATION_ID, ALIAS, "kaffee"),
     ):
         if art == "licht" and not licht:
+            continue
+        if art == "waechter" and not waechter_einst and waechter is None:
             continue
         try:
             runs = laeufe(ha, automation_id)
@@ -4841,6 +5096,27 @@ def argumente(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--waechter",
+        nargs="?",
+        const=WAECHTER_AN,
+        metavar="aus",
+        help=(
+            f"Eine dritte Automation als Wächter: Ist die Kaffeemaschine {WAECHTER_MINUTEN} Minuten „nicht verfügbar“, "
+            "lädt sie Home Connect neu (wie --home-connect-neu-laden) und meldet in Home Assistant und aufs Handy, ob "
+            f"die Maschine wieder da ist; morgens vor dem Zeitfenster und abends um {WAECHTER_ABENDS[:5]} Uhr prüft sie "
+            "zusätzlich. „aus“ entfernt den Wächter wieder"
+        ),
+    )
+    parser.add_argument(
+        "--benachrichtigen",
+        action="append",
+        metavar="DIENST",
+        help=(
+            "Für --waechter: wohin die Meldung aufs Handy geht, z. B. notify.mobile_app_iphone (mehrfach möglich); ohne "
+            "Angabe werden die Geräte mit der Home-Assistant-App genommen. „keine“: nur Meldungen in Home Assistant"
+        ),
+    )
+    parser.add_argument(
         "--von",
         type=uhrzeit,
         help=f"Anfang des Zeitfensters (Standard {STANDARD_VON}; bei einer vorhandenen Automation deren Wert)",
@@ -5081,6 +5357,57 @@ def dunkel_bestimmen(
     return dunkel, schwelle
 
 
+def handys_bestimmen(
+    ha: HomeAssistant, args: argparse.Namespace, vorhanden: dict[str, Any], interaktiv: bool
+) -> list[str]:
+    """Wohin der Wächter aufs Handy meldet: die Dienste aus --benachrichtigen, sonst die der gespeicherten
+    Wächter-Automation (solange es sie noch gibt), sonst alle Geräte mit der Home-Assistant-App."""
+    dienste = benachrichtigungsdienste(ha)
+    if args.benachrichtigen:
+        handys = [dienst_name(dienst) for dienst in args.benachrichtigen]
+        if KEINE_HANDYS in handys:
+            if len(handys) > 1:
+                raise Abbruch("--benachrichtigen keine und ein Dienst passen nicht zusammen.")
+            handys = []
+        for dienst in handys:
+            if dienst not in dienste:
+                liste = ", ".join(f"notify.{d}" for d in dienste) or "keine"
+                raise Abbruch(
+                    f"Den Benachrichtigungsdienst notify.{dienst} gibt es in Home Assistant nicht. Vorhanden: {liste}."
+                )
+    elif vorhanden.get("handys") is not None and all(handy in dienste for handy in vorhanden["handys"]):
+        handys = list(vorhanden["handys"])
+    else:
+        handys = [dienst for dienst in dienste if dienst.startswith(HANDY_DIENSTE)]
+        if not handys:
+            print(
+                "⚠ Kein Gerät mit der Home-Assistant-App gefunden (kein Dienst notify.mobile_app_…) – der Wächter "
+                "meldet nur in Home Assistant. Ein anderer Dienst: --benachrichtigen notify.…"
+            )
+        elif len(handys) > 1 and interaktiv:
+            gewaehlt = menue(
+                "Mehrere Geräte mit der Home-Assistant-App gefunden – auf welche soll der Wächter melden? "
+                "(mehrere möglich)",
+                [f"notify.{handy}" for handy in handys],
+                mehrere=True,
+            )
+            handys = [handys[index] for index in gewaehlt]
+        elif len(handys) > 1:
+            print(
+                "  Alle Geräte mit der Home-Assistant-App bekommen die Meldung – einschränken mit "
+                "--benachrichtigen notify.…"
+            )
+    if handys:
+        print(
+            "✓ Meldung aufs Handy: "
+            + ", ".join(f"notify.{handy}" for handy in handys)
+            + f" (zwischen {HANDY_VON[:5]} und {HANDY_BIS[:5]} Uhr – nachts nur in Home Assistant)"
+        )
+    else:
+        print("✓ Der Wächter meldet nur in Home Assistant, nicht aufs Handy.")
+    return handys
+
+
 def kaffeemaschine_bestimmen(
     ha: HomeAssistant,
     args: argparse.Namespace,
@@ -5273,16 +5600,38 @@ def _einrichten(ha: HomeAssistant, args: argparse.Namespace, interaktiv: bool) -
             )
         dunkel, dunkel_unter = dunkel_bestimmen(ha, args, zustaende, vorhandenes_licht, interaktiv)
 
+    # Der Wächter lädt Home Connect neu, wenn die Maschine länger „nicht verfügbar“ ist. Gibt es ihn
+    # schon, wird er mit übernommen (und mit der aktuellen Kaffeemaschine neu geschrieben).
+    vorhandener_waechter = waechter_uebernehmen(vorhandene_automation(ha, WAECHTER_AUTOMATION_ID) or {})
+    waechter_konfig = None
+    handys: list[str] = []
+    if args.waechter == WAECHTER_AUS:
+        if args.benachrichtigen:
+            raise Abbruch("--waechter aus und --benachrichtigen passen nicht zusammen.")
+    elif args.waechter or vorhandener_waechter:
+        if vorhandener_waechter and not args.waechter:
+            print("✓ Die Wächter-Automation gibt es schon – sie wird übernommen, soweit nichts anderes angegeben ist.")
+        handys = handys_bestimmen(ha, args, vorhandener_waechter, interaktiv)
+    elif args.benachrichtigen:
+        raise Abbruch("--benachrichtigen gehört zum Wächter: bitte --waechter mit angeben.")
+
     von = args.von or vorhanden.get("von") or uhrzeit(STANDARD_VON)
     bis = args.bis or vorhanden.get("bis") or uhrzeit(STANDARD_BIS)
     config = automation_config(alarmanlagen, kaffeemaschine, von, bis, unscharf)
     licht_konfig = licht_config(kaffeemaschine, licht, dunkel, dunkel_unter) if licht else None
+    if args.waechter != WAECHTER_AUS and (args.waechter or vorhandener_waechter):
+        waechter_konfig = waechter_config(kaffeemaschine, handys, von)
     if args.nur_anzeigen:
         print("\nDiese Automation würde eingerichtet (nichts geändert):")
         print(json.dumps(config, indent=2, ensure_ascii=False))
         if licht_konfig:
             print("\nUnd diese zweite Automation für das Licht an der Maschine:")
             print(json.dumps(licht_konfig, indent=2, ensure_ascii=False))
+        if waechter_konfig:
+            print("\nUnd diese Automation als Wächter über die Verbindung zu Home Connect:")
+            print(json.dumps(waechter_konfig, indent=2, ensure_ascii=False))
+        elif args.waechter == WAECHTER_AUS:
+            print(f"\nDie Automation „{WAECHTER_ALIAS}“ würde entfernt.")
         return 0
 
     ergebnis, automation = installieren(ha, config)
@@ -5307,6 +5656,27 @@ def _einrichten(ha: HomeAssistant, args: argparse.Namespace, interaktiv: bool) -
             raise Abbruch(
                 "Die Licht-Automation ist nicht aktiv. Details zeigt ihre Ablaufverfolgung in Home Assistant."
             )
+
+    if waechter_konfig:
+        ergebnis, waechter_automation = installieren(ha, waechter_konfig, WAECHTER_AUTOMATION_ID)
+        waechter_aktiv = waechter_automation["state"] == "on"
+        print(
+            f"✓ Automation {ergebnis}: „{WAECHTER_ALIAS}“\n"
+            f"  {waechter_automation['entity_id']}, "
+            f"{'aktiv' if waechter_aktiv else 'NICHT aktiv: ' + waechter_automation['state']}\n"
+            f"  Ist {kaffeemaschine} {WAECHTER_MINUTEN} Minuten „nicht verfügbar“, lädt der Wächter Home Connect neu "
+            f"und meldet, ob die Maschine wieder da ist. Kontrolle außerdem um {kontrollzeit(von)[:5]} und "
+            f"{WAECHTER_ABENDS[:5]} Uhr."
+        )
+        if not waechter_aktiv:
+            raise Abbruch(
+                "Die Wächter-Automation ist nicht aktiv. Details zeigt ihre Ablaufverfolgung in Home Assistant."
+            )
+    elif args.waechter == WAECHTER_AUS:
+        if automation_entfernen(ha, WAECHTER_AUTOMATION_ID):
+            print(f"✓ Automation entfernt: „{WAECHTER_ALIAS}“")
+        else:
+            print("✓ Es gab keine Wächter-Automation – nichts zu entfernen.")
 
     if args.probelauf:
         print("Probelauf: Automation wird ausgelöst …")
@@ -5336,9 +5706,15 @@ def _einrichten(ha: HomeAssistant, args: argparse.Namespace, interaktiv: bool) -
             if licht
             else ""
         )
+        + (
+            " Der Wächter lädt Home Connect neu, wenn die Maschine länger nicht verfügbar ist, und meldet sich dann."
+            if waechter_konfig
+            else ""
+        )
         + "\nZum Ändern: Einstellungen → Automationen & Szenen → „"
         + ALIAS
         + ("“ bzw. „" + LICHT_ALIAS if licht else "")
+        + ("“ bzw. „" + WAECHTER_ALIAS if waechter_konfig else "")
         + "“."
     )
     return 0
